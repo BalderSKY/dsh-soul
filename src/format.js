@@ -1,4 +1,5 @@
 import { bounded, oneLine } from './util.js'
+import { STRESSED_BADGE } from './healer.js'
 
 const cleanCell = (value, max = 140) => {
   const s = oneLine(String(value ?? '')).replaceAll('|', '\\|').trim()
@@ -43,6 +44,7 @@ function statusTagsOf(item, { history = false } = {}) {
     tags.push(history && by ? `superseded:${by}` : 'superseded')
   }
   if (item?.stale_check || item?.needsVerify) tags.push('needs-verify')
+  if (item?.status === 'stressed') tags.push('stressed')
   if (item?.contradictedBy || item?.contradicted) tags.push('contradicted')
   if (item?.state && item.state !== 'active') tags.push(String(item.state))
   return tags.length ? tags.map(t => `[${t}]`).join(' ') : 'active'
@@ -155,7 +157,8 @@ export function formatRecall(result = {}, { depth = 'l1', history = false } = {}
       const kind = cleanCell(item.kind ?? '-', 14)
       const q = fmtNum(item.q_value ?? item.qValue ?? 0.5, 2)
       const status = statusTagsOf(item, { history })
-      const claim = cleanCell(item.claim ?? item.text ?? '', level === 'l2' ? 280 : 120)
+      const prefix = item?.status === 'stressed' ? `${STRESSED_BADGE} ` : ''
+      const claim = `${prefix}${cleanCell(item.claim ?? item.text ?? '', level === 'l2' ? 280 : 120)}`
       const src = provenanceOf(item)
       lines.push(`${id} | ${kind} | ${q} | ${status} | ${claim} | ${src}`)
       if (level === 'l2' && item.excerpt) {
@@ -375,5 +378,48 @@ export function formatEvolveDiff(proposal = null) {
     }
   }
 
+  return lines.join('\n')
+}
+
+/**
+ * Format `/soul log [n]` memory revision history (`mem_rev`).
+ */
+export function formatMemRevs(revs = []) {
+  const list = Array.isArray(revs) ? revs : []
+  if (!list.length) return '## Memory Revisions\n_No revisions recorded yet._'
+  const lines = ['## Memory Revisions', 'rev | parent | reason | time', '----|--------|--------|-----']
+  for (const r of list) {
+    lines.push(`${cleanCell(r.id, 20)} | ${cleanCell(r.parent ?? '-', 20)} | ${cleanCell(r.reason ?? '-', 32)} | ${fmtTime(r.created_at ?? r.createdAt)}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Format `/soul diff <revA> <revB>` delta comparison between two `mem_rev` snapshots.
+ */
+export function formatMemRevDiff(diff = null) {
+  if (!diff || typeof diff !== 'object') return '## Memory Revision Diff\n_No diff available._'
+  const lines = [
+    `## Memory Revision Diff: \`${cleanCell(diff.revA, 20)}\` -> \`${cleanCell(diff.revB, 20)}\``,
+    `- Added: ${Array.isArray(diff.added) ? diff.added.length : 0} · Removed: ${Array.isArray(diff.removed) ? diff.removed.length : 0} · Changed: ${Array.isArray(diff.changed) ? diff.changed.length : 0}`,
+  ]
+  if (Array.isArray(diff.keys) && diff.keys.length) {
+    lines.push(`- Keys: ${diff.keys.slice(0, 12).map(k => `\`${cleanCell(k, 28)}\``).join(', ')}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Format COW memory branch list (`mem_branch`).
+ */
+export function formatBranches(branches = [], currentBranch = '*') {
+  const list = Array.isArray(branches) ? branches : []
+  if (!list.length) return '## Memory Branches\n- `*` (baseline)'
+  const lines = ['## Memory Branches', 'branch | parent | label', '-------|--------|------']
+  for (const b of list) {
+    const id = b.branch_id ?? b.branchId ?? b.id ?? '*'
+    const mark = id === currentBranch ? ' (current)' : ''
+    lines.push(`\`${cleanCell(id, 40)}\`${mark} | \`${cleanCell(b.parent_branch_id ?? b.parentBranchId ?? '-', 40)}\` | ${cleanCell(b.label ?? '-', 60)}`)
+  }
   return lines.join('\n')
 }

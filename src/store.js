@@ -1,12 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { hash, id, day, clean, bounded, oneLine, redact, redactData, redactText, terms as termSet, sameTask, entities, similarity, NODE_TERMS } from './util.js'
 import { segment } from './span-index.js'
 import { prepareGraphSearch } from './graph-search.js'
 import { prepareCues } from './recall-cues.js'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -16,6 +16,46 @@ const jsonText = value => value === null || value === undefined ? null : bounded
 const parseJson = (value, fallback) => {
   if (!value) return fallback
   try { return JSON.parse(value) } catch { return fallback }
+}
+
+const RESTORABLE_NODE_COLS = [
+  'claim', 'kind', 'state', 'valid_to', 'valid_from', 'superseded_by', 'pin',
+  'q_value', 'helpful', 'harmful', 'last_helpful_at', 'stale_check',
+  'status', 'stress_reason', 'symbol_hash', 'lobe_id', 'compiled_guardrail',
+  'branch', 'paths_glob', 'git_sha', 'context_text', 'terms', 'anchor',
+  'hash', 'weight', 'support', 'hits', 'salience', 'seen',
+]
+
+function toFloat32Array(vec) {
+  if (!vec) return null
+  if (vec instanceof Float32Array) return vec
+  if (Array.isArray(vec)) return Float32Array.from(vec)
+  if (ArrayBuffer.isView(vec)) {
+    return new Float32Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength))
+  }
+  return null
+}
+
+function fromFloat32Blob(blob) {
+  if (!blob) return new Float32Array(0)
+  const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob)
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return new Float32Array(copy.buffer)
+}
+
+function parseJsonStrict(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value !== 'string') return value
+  try { return JSON.parse(value) } catch { return null }
+}
+
+function canonicalJson(value) {
+  if (value === null || value === undefined) return 'null'
+  if (typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const keys = Object.keys(value).sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`
 }
 
 function buildContextText(node) {
@@ -61,6 +101,7 @@ function ftsMatchQuery(queryOrTerms) {
 export class Store {
   constructor(path, { now = Date.now, maxNodes = 500, tieredRetention = false, rankedRecall = false, adaptiveRecall = false, readOnly = false } = {}) {
     this.now = now
+    this.dbPath = path
     // The configured cap, so the automatic prune after every write honours `memory.maxNodes`
     // instead of a hard-coded 500 that only `/mem prune` could override.
     this.maxNodes = maxNodes
@@ -320,6 +361,72 @@ export class Store {
           dim INTEGER NOT NULL,
           vec BLOB NOT NULL);
 
+        -- v11: Plane 1 working state frame, antibody immune system, GNG mycelium overlay,
+        -- O(1) COW branch registry, and delta revision snapshots.
+        CREATE TABLE IF NOT EXISTS working_frame(
+          scope TEXT NOT NULL,
+          session TEXT NOT NULL,
+          goal TEXT,
+          dead_ends TEXT NOT NULL DEFAULT '[]',
+          hypotheses TEXT NOT NULL DEFAULT '[]',
+          active_surface TEXT NOT NULL DEFAULT '[]',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(scope, session));
+
+        CREATE TABLE IF NOT EXISTS antibody(
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          err_sig_hi INTEGER NOT NULL,
+          err_sig_lo INTEGER NOT NULL,
+          paths_glob TEXT,
+          root_cause TEXT NOT NULL,
+          fix_recipe TEXT NOT NULL,
+          git_sha TEXT,
+          q_value REAL NOT NULL DEFAULT 0.85,
+          hits INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS antibody_scope ON antibody(scope);
+
+        CREATE TABLE IF NOT EXISTS gng_unit(
+          scope TEXT NOT NULL,
+          branch_id TEXT NOT NULL DEFAULT '*',
+          id TEXT NOT NULL,
+          label TEXT NOT NULL,
+          vector BLOB NOT NULL,
+          error REAL NOT NULL DEFAULT 0,
+          member_count INTEGER NOT NULL DEFAULT 0,
+          tombstone INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(scope, branch_id, id));
+
+        CREATE TABLE IF NOT EXISTS gng_edge(
+          scope TEXT NOT NULL,
+          branch_id TEXT NOT NULL DEFAULT '*',
+          source_id TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          age INTEGER NOT NULL DEFAULT 0,
+          tombstone INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(scope, branch_id, source_id, target_id));
+
+        CREATE TABLE IF NOT EXISTS mem_branch(
+          scope TEXT NOT NULL,
+          branch_id TEXT NOT NULL,
+          parent_branch_id TEXT,
+          created_at INTEGER NOT NULL,
+          label TEXT,
+          PRIMARY KEY(scope, branch_id));
+
+        CREATE TABLE IF NOT EXISTS mem_rev(
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          parent TEXT,
+          delta_blob TEXT NOT NULL,
+          reason TEXT,
+          created_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS mem_rev_scope ON mem_rev(scope, created_at);
+
         COMMIT;
       `)
       // v9 + v10 columns added idempotently for both fresh and upgraded databases.
@@ -420,6 +527,23 @@ export class Store {
         if (!hadNodeFts || (version > 0 && version < 10)) {
           this.db.exec("INSERT INTO node_fts(node_fts) VALUES('rebuild')")
         }
+        // v10 -> v11 atomic lossless migration: add health/topology/symbol/guardrail columns
+        // idempotently for both upgraded v10 DBs and fresh v11 DBs, and backfill NULL defaults.
+        addColumn('node', 'status', "TEXT DEFAULT 'healthy'")
+        addColumn('node', 'stress_reason', 'TEXT')
+        addColumn('node', 'symbol_hash', 'TEXT')
+        addColumn('node', 'lobe_id', 'TEXT')
+        addColumn('node', 'compiled_guardrail', 'INTEGER DEFAULT 0')
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS node_lobe ON node(scope, lobe_id);
+          CREATE INDEX IF NOT EXISTS node_status ON node(scope, status);
+        `)
+        if (version > 0 && version < 11) {
+          this.db.exec(`
+            UPDATE node SET status = 'healthy' WHERE status IS NULL;
+            UPDATE node SET compiled_guardrail = 0 WHERE compiled_guardrail IS NULL;
+          `)
+        }
         this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
       })
       if (this.rankedRecall || adaptiveRecall) this.tx(() => prepareGraphSearch(this.db))
@@ -489,6 +613,8 @@ export class Store {
   }
 
   bump() { this.db.prepare("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='epoch'").run() }
+
+  bumpGraphEpoch() { return ++this.graphEpoch }
 
   readMeta(key) {
     return this.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? null
@@ -826,15 +952,21 @@ export class Store {
       const insert = this.db.prepare(`INSERT INTO node(
         id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
         weight,support,hits,state,created,seen,session,salience,turn,
-        superseded_by,branch,paths_glob,git_sha,event_time,stale_check,q_value,helpful,harmful,last_helpful_at,context_text)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        superseded_by,branch,paths_glob,git_sha,event_time,stale_check,q_value,helpful,harmful,last_helpful_at,context_text,
+        status,stress_reason,symbol_hash,lobe_id,compiled_guardrail)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
           support=support+1, seen=excluded.seen, claim=excluded.claim, terms=excluded.terms,
           hash=COALESCE(excluded.hash, hash), salience=MAX(salience, excluded.salience),
           context_text=CASE WHEN excluded.context_text != '' THEN excluded.context_text ELSE node.context_text END,
           branch=CASE WHEN excluded.branch != '*' THEN excluded.branch ELSE node.branch END,
           paths_glob=COALESCE(excluded.paths_glob, node.paths_glob),
-          git_sha=COALESCE(excluded.git_sha, node.git_sha)
+          git_sha=COALESCE(excluded.git_sha, node.git_sha),
+          status=CASE WHEN excluded.status != 'healthy' THEN excluded.status ELSE node.status END,
+          stress_reason=COALESCE(excluded.stress_reason, node.stress_reason),
+          symbol_hash=COALESCE(excluded.symbol_hash, node.symbol_hash),
+          lobe_id=COALESCE(excluded.lobe_id, node.lobe_id),
+          compiled_guardrail=MAX(COALESCE(node.compiled_guardrail, 0), excluded.compiled_guardrail)
         WHERE node.state = 'active'`)
       const written = []
       for (const node of nodes) {
@@ -847,6 +979,7 @@ export class Store {
         const validTo = node.valid_to != null && Number.isFinite(Number(node.valid_to)) ? Number(node.valid_to) : null
         const eventTime = node.event_time != null && Number.isFinite(Number(node.event_time)) ? Number(node.event_time) : validFrom
         const qValue = node.q_value != null && Number.isFinite(Number(node.q_value)) ? Math.max(0.05, Math.min(1.0, Number(node.q_value))) : 0.5
+        const status = typeof node.status === 'string' && node.status.trim() ? node.status.trim() : 'healthy'
         const res = insert.run(
           node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim, NODE_TERMS)),
           node.anchor ?? null, node.hash ?? null, node.source ?? null, Number.isFinite(Number(node.seq)) ? Number(node.seq) : 0,
@@ -855,6 +988,7 @@ export class Store {
           node.superseded_by ?? null, branch, node.paths_glob ?? null, node.git_sha ?? null,
           eventTime, node.stale_check ? 1 : 0, qValue, Number(node.helpful) || 0, Number(node.harmful) || 0,
           node.last_helpful_at ?? null, ctxText,
+          status, node.stress_reason ?? null, node.symbol_hash ?? null, node.lobe_id ?? null, node.compiled_guardrail ? 1 : 0,
         )
         if (res.changes > 0) written.push({ id: node.id, scope, claim })
       }
@@ -959,8 +1093,14 @@ export class Store {
    * a narrower window made the oldest fifth of the graph invisible to every lexical lookup.
    */
   activeNodes(scope, limit = this.maxNodes, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
-    const branchSql = branch ? "AND branch IN ('*', ?)" : ''
-    const args = branch ? [scope, branch, limit] : [scope, limit]
+    let branchSql = ''
+    let args = [scope, limit]
+    if (branch) {
+      const chain = this.resolveBranchChain(scope, branch)
+      const slots = chain.map(() => '?').join(',')
+      branchSql = `AND branch IN (${slots})`
+      args = [scope, ...chain, limit]
+    }
     return this.db.prepare(`SELECT * FROM node WHERE scope=? AND ${includeRetired ? "state IN ('active','retired','stale')" : "state='active'"}
       ${includeSuperseded ? '' : 'AND valid_to IS NULL'} ${branchSql}
       ORDER BY pin DESC, seen DESC LIMIT ?`).all(...args).map(row => this.parseNode(row))
@@ -1073,6 +1213,38 @@ export class Store {
     return changes
   }
 
+  /** Set health status (e.g. 'healthy', 'stressed', 'quarantined') and optional stress reason on a node. */
+  setNodeStatus(nodeId, status, stressReason = null) {
+    const changes = this.db.prepare('UPDATE node SET status=?, stress_reason=? WHERE id=?')
+      .run(String(status ?? 'healthy'), stressReason === null || stressReason === undefined ? null : String(stressReason), nodeId).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return changes
+  }
+
+  /** Assign a node to a GNG topology lobe capsule (or null to clear). */
+  setNodeLobe(nodeId, lobeId) {
+    const changes = this.db.prepare('UPDATE node SET lobe_id=? WHERE id=?')
+      .run(lobeId === null || lobeId === undefined ? null : String(lobeId), nodeId).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return changes
+  }
+
+  /** Store or clear the normalized symbol-block SHA-256 prefix hash for a node. */
+  setNodeSymbolHash(nodeId, symbolHash) {
+    const changes = this.db.prepare('UPDATE node SET symbol_hash=? WHERE id=?')
+      .run(symbolHash === null || symbolHash === undefined ? null : String(symbolHash), nodeId).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return changes
+  }
+
+  /** Mark or unmark a node as a compiled guardrail (excluded from redundant runtime reflex hints). */
+  setNodeCompiledGuardrail(nodeId, flag) {
+    const changes = this.db.prepare('UPDATE node SET compiled_guardrail=? WHERE id=?')
+      .run(flag ? 1 : 0, nodeId).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return changes
+  }
+
   /**
    * Contextualized FTS5 search over `node_fts(claim, context_text, terms)` with BM25 weights
    * (3.0, 1.5, 1.0). Returns parsed nodes with `.bm` score (lower is better).
@@ -1082,7 +1254,8 @@ export class Store {
     const rawTokens = Array.isArray(queryOrTerms) ? queryOrTerms : termSet(String(queryOrTerms ?? ''), NODE_TERMS)
     const match = ftsMatchQuery(rawTokens)
     if (!match) return []
-    const branchSql = branch ? "AND n.branch IN ('*', ?)" : ''
+    const chain = branch ? this.resolveBranchChain(scope, branch) : null
+    const branchSql = chain ? `AND n.branch IN (${chain.map(() => '?').join(',')})` : ''
     const sql = `SELECT n.*, bm25(node_fts, 3.0, 1.5, 1.0) AS bm
       FROM node_fts JOIN node n ON n.rowid = node_fts.rowid
       WHERE node_fts MATCH ? AND n.scope = ?
@@ -1091,7 +1264,7 @@ export class Store {
         ${branchSql}
       ORDER BY bm ASC, n.seen DESC, n.id ASC LIMIT ?`
     const runMatch = m => {
-      const args = branch ? [m, scope, branch, limit] : [m, scope, limit]
+      const args = chain ? [m, scope, ...chain, limit] : [m, scope, limit]
       return this.db.prepare(sql).all(...args).map(row => this.parseNode(row))
     }
     try {
@@ -1254,29 +1427,646 @@ export class Store {
 
   putNodeVec(nodeId, vec) {
     if (!nodeId || !vec) throw new Error('node_vec 需要 nodeId 和 vec')
-    const f32 = vec instanceof Float32Array
-      ? vec
-      : Array.isArray(vec)
-        ? Float32Array.from(vec)
-        : ArrayBuffer.isView(vec)
-          ? new Float32Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength))
-          : null
+    const f32 = toFloat32Array(vec)
     if (!f32 || !f32.length) throw new Error('无效向量')
     const blob = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength)
     this.db.prepare('INSERT OR REPLACE INTO node_vec(node_id, dim, vec) VALUES (?,?,?)').run(String(nodeId), f32.length, blob)
     return { node_id: String(nodeId), dim: f32.length }
   }
 
+  /** Alias for putNodeVec preserving v3.5 storage API consistency. */
+  upsertNodeVec(nodeId, vec) {
+    return this.putNodeVec(nodeId, vec)
+  }
+
   listNodeVecs(scope, { includeInactive = false } = {}) {
     const rows = this.db.prepare(`SELECT v.node_id, v.dim, v.vec
       FROM node_vec v JOIN node n ON n.id = v.node_id
       WHERE n.scope = ? ${includeInactive ? '' : "AND n.state='active' AND n.valid_to IS NULL"}`).all(scope)
-    return rows.map(row => {
-      const bytes = row.vec instanceof Uint8Array ? row.vec : new Uint8Array(row.vec)
-      const copy = new Uint8Array(bytes.byteLength)
-      copy.set(bytes)
-      return { node_id: row.node_id, dim: row.dim, vec: new Float32Array(copy.buffer) }
+    return rows.map(row => ({
+      node_id: row.node_id,
+      dim: row.dim,
+      vec: fromFloat32Blob(row.vec),
+    }))
+  }
+
+  // -- O(1) COW branch overlays (v11) --------------------------------------
+
+  /** Ensure a branch metadata row exists in `mem_branch` without overwriting existing entries. */
+  ensureBranch(scope, branchId, parentBranchId = null, label = null) {
+    if (!scope || typeof scope !== 'string') throw new Error('scope must be a non-empty string')
+    if (!branchId || typeof branchId !== 'string') throw new Error('branchId must be a non-empty string')
+    const cleanBranch = branchId.trim()
+    if (!cleanBranch) throw new Error('branchId must be a non-empty string')
+    const existing = this.db.prepare('SELECT * FROM mem_branch WHERE scope=? AND branch_id=?').get(scope, cleanBranch)
+    if (existing) {
+      return {
+        scope: existing.scope,
+        branch_id: existing.branch_id,
+        parent_branch_id: existing.parent_branch_id ?? null,
+        created_at: Number(existing.created_at),
+        label: existing.label ?? null,
+      }
+    }
+    const now = this.now()
+    const parent = cleanBranch === '*' ? null : (parentBranchId ? String(parentBranchId).trim() || null : null)
+    const displayLabel = label === null || label === undefined ? (cleanBranch === '*' ? 'Root' : cleanBranch) : String(label)
+    this.db.prepare('INSERT INTO mem_branch(scope, branch_id, parent_branch_id, created_at, label) VALUES (?,?,?,?,?)')
+      .run(scope, cleanBranch, parent, now, displayLabel)
+    this.bumpGraphEpoch()
+    return {
+      scope,
+      branch_id: cleanBranch,
+      parent_branch_id: parent,
+      created_at: now,
+      label: displayLabel,
+    }
+  }
+
+  /** O(1) Copy-on-Write branch fork — inserts a single row in `mem_branch`. */
+  forkBranch(scope, newBranchId, parentBranchId = '*', label = null) {
+    if (!scope || typeof scope !== 'string') throw new Error('scope must be a non-empty string')
+    if (!newBranchId || typeof newBranchId !== 'string') throw new Error('newBranchId must be a non-empty string')
+    const cleanNew = newBranchId.trim()
+    if (!cleanNew) throw new Error('newBranchId must be a non-empty string')
+    if (cleanNew === '*') throw new Error("Cannot fork root branch '*'")
+    const cleanParent = (parentBranchId ?? '*').toString().trim() || '*'
+    if (cleanParent === '*') {
+      this.ensureBranch(scope, '*', null, 'Root')
+    } else if (!this.db.prepare('SELECT 1 FROM mem_branch WHERE scope=? AND branch_id=?').get(scope, cleanParent)) {
+      throw new Error(`Parent branch does not exist: ${cleanParent}`)
+    }
+    if (this.db.prepare('SELECT 1 FROM mem_branch WHERE scope=? AND branch_id=?').get(scope, cleanNew)) {
+      throw new Error(`Branch already exists: ${cleanNew}`)
+    }
+    const now = this.now()
+    const displayLabel = label === null || label === undefined ? cleanNew : String(label)
+    this.db.prepare('INSERT INTO mem_branch(scope, branch_id, parent_branch_id, created_at, label) VALUES (?,?,?,?,?)')
+      .run(scope, cleanNew, cleanParent, now, displayLabel)
+    this.bumpGraphEpoch()
+    return {
+      scope,
+      branch_id: cleanNew,
+      parent_branch_id: cleanParent,
+      created_at: now,
+      label: displayLabel,
+    }
+  }
+
+  /** O(1) COW branch discard — refuses '*' or root branches, removes only overlay rows. */
+  discardBranch(scope, branchId) {
+    if (!scope || typeof scope !== 'string') throw new Error('scope must be a non-empty string')
+    if (!branchId || typeof branchId !== 'string') throw new Error('branchId must be a non-empty string')
+    const cleanBranch = branchId.trim()
+    if (cleanBranch === '*') throw new Error("Cannot discard the root branch '*'")
+    const row = this.db.prepare('SELECT * FROM mem_branch WHERE scope=? AND branch_id=?').get(scope, cleanBranch)
+    if (!row) throw new Error(`Branch does not exist: ${cleanBranch}`)
+    if (!row.parent_branch_id) throw new Error(`Cannot discard root branch: ${cleanBranch}`)
+
+    return this.tx(() => {
+      this.db.prepare('DELETE FROM mention WHERE scope=? AND node IN (SELECT id FROM node WHERE scope=? AND branch=?)')
+        .run(scope, scope, cleanBranch)
+      const delEdges = this.db.prepare(`DELETE FROM edge WHERE scope=? AND (
+        src IN (SELECT id FROM node WHERE scope=? AND branch=?)
+        OR dst IN (SELECT id FROM node WHERE scope=? AND branch=?))`)
+        .run(scope, scope, cleanBranch, scope, cleanBranch)
+      this.db.prepare('DELETE FROM node_vec WHERE node_id IN (SELECT id FROM node WHERE scope=? AND branch=?)')
+        .run(scope, cleanBranch)
+      const delNodes = this.db.prepare('DELETE FROM node WHERE scope=? AND branch=?').run(scope, cleanBranch)
+      const delGngUnits = this.db.prepare('DELETE FROM gng_unit WHERE scope=? AND branch_id=?').run(scope, cleanBranch)
+      const delGngEdges = this.db.prepare('DELETE FROM gng_edge WHERE scope=? AND branch_id=?').run(scope, cleanBranch)
+      const delBranch = this.db.prepare('DELETE FROM mem_branch WHERE scope=? AND branch_id=?').run(scope, cleanBranch)
+      this.bumpGraphEpoch()
+      return {
+        deletedNodes: Number(delNodes.changes || 0),
+        deletedEdges: Number(delEdges.changes || 0),
+        deletedGngUnits: Number(delGngUnits.changes || 0),
+        deletedGngEdges: Number(delGngEdges.changes || 0),
+        deletedBranches: Number(delBranch.changes || 0),
+      }
     })
+  }
+
+  /** List all registered COW branches for a scope ordered oldest first. */
+  listBranches(scope) {
+    return this.db.prepare('SELECT scope, branch_id, parent_branch_id, created_at, label FROM mem_branch WHERE scope=? ORDER BY created_at ASC, branch_id ASC')
+      .all(scope)
+      .map(row => ({
+        scope: row.scope,
+        branch_id: row.branch_id,
+        parent_branch_id: row.parent_branch_id ?? null,
+        created_at: Number(row.created_at),
+        label: row.label ?? null,
+      }))
+  }
+
+  /** Resolve ordered ancestor chain from child branch up to universal root '*'. */
+  resolveBranchChain(scope, branchId) {
+    if (!branchId || branchId === '*') return ['*']
+    const chain = []
+    const seen = new Set()
+    let current = String(branchId).trim()
+    const lookup = this.db.prepare('SELECT parent_branch_id FROM mem_branch WHERE scope=? AND branch_id=?')
+    while (current) {
+      if (seen.has(current)) break
+      seen.add(current)
+      chain.push(current)
+      if (current === '*') break
+      const row = lookup.get(scope, current)
+      current = row?.parent_branch_id ?? null
+    }
+    if (!seen.has('*')) chain.push('*')
+    return chain
+  }
+
+  // -- mem_rev delta snapshots & rollback (v11) ----------------------------
+
+  /** Record a delta revision snapshot in `mem_rev`. */
+  recordMemRev(scope, { parent = null, delta, reason = 'auto-dream' } = {}) {
+    if (!scope || typeof scope !== 'string') throw new Error('scope must be a non-empty string')
+    if (delta === undefined) throw new Error('mem_rev 需要 delta')
+    const revId = id()
+    const now = this.now()
+    const deltaBlob = JSON.stringify(delta)
+    const cleanReason = reason === null || reason === undefined ? null : String(reason)
+    this.db.prepare('INSERT INTO mem_rev(id, scope, parent, delta_blob, reason, created_at) VALUES (?,?,?,?,?,?)')
+      .run(revId, scope, parent ?? null, deltaBlob, cleanReason, now)
+    return {
+      id: revId,
+      scope,
+      parent: parent ?? null,
+      delta,
+      delta_blob: deltaBlob,
+      reason: cleanReason,
+      created_at: now,
+    }
+  }
+
+  /** List newest memory delta revisions for a scope. */
+  listMemRevs(scope, limit = 20) {
+    const cap = Math.max(1, Number(limit) || 20)
+    return this.db.prepare('SELECT * FROM mem_rev WHERE scope=? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(scope, cap)
+      .map(row => ({
+        id: row.id,
+        scope: row.scope,
+        parent: row.parent ?? null,
+        delta: parseJsonStrict(row.delta_blob),
+        delta_blob: row.delta_blob,
+        reason: row.reason ?? null,
+        created_at: Number(row.created_at),
+      }))
+  }
+
+  /** Structurally diff two `mem_rev` delta snapshots. */
+  diffMemRevs(revIdA, revIdB) {
+    const rowA = this.db.prepare('SELECT * FROM mem_rev WHERE id=?').get(revIdA)
+    const rowB = this.db.prepare('SELECT * FROM mem_rev WHERE id=?').get(revIdB)
+    if (!rowA) throw new Error(`Revision not found: ${revIdA}`)
+    if (!rowB) throw new Error(`Revision not found: ${revIdB}`)
+    const deltaA = parseJsonStrict(rowA.delta_blob)
+    const deltaB = parseJsonStrict(rowB.delta_blob)
+
+    const added = []
+    const removed = []
+    const changed = []
+    if (Array.isArray(deltaA?.nodes) || Array.isArray(deltaB?.nodes)) {
+      const mapA = new Map((Array.isArray(deltaA?.nodes) ? deltaA.nodes : []).filter(n => n?.id).map(n => [n.id, n]))
+      const mapB = new Map((Array.isArray(deltaB?.nodes) ? deltaB.nodes : []).filter(n => n?.id).map(n => [n.id, n]))
+      for (const [nodeId, entryB] of mapB) {
+        if (!mapA.has(nodeId)) added.push(nodeId)
+        else {
+          const entryA = mapA.get(nodeId)
+          const valA = entryA.after !== undefined ? entryA.after : entryA
+          const valB = entryB.after !== undefined ? entryB.after : entryB
+          if (canonicalJson(valA) !== canonicalJson(valB)) {
+            changed.push({ id: nodeId, from: valA, to: valB })
+          }
+        }
+      }
+      for (const nodeId of mapA.keys()) {
+        if (!mapB.has(nodeId)) removed.push(nodeId)
+      }
+    }
+
+    const objA = deltaA && typeof deltaA === 'object' && !Array.isArray(deltaA) ? deltaA : {}
+    const objB = deltaB && typeof deltaB === 'object' && !Array.isArray(deltaB) ? deltaB : {}
+    const keyAdded = []
+    const keyRemoved = []
+    const keyChanged = []
+    for (const k of Object.keys(objB)) {
+      if (!(k in objA)) keyAdded.push(k)
+      else if (canonicalJson(objA[k]) !== canonicalJson(objB[k])) {
+        keyChanged.push({ key: k, from: objA[k], to: objB[k] })
+      }
+    }
+    for (const k of Object.keys(objA)) {
+      if (!(k in objB)) keyRemoved.push(k)
+    }
+
+    return {
+      revA: rowA.id,
+      revB: rowB.id,
+      scope: rowA.scope,
+      added,
+      removed,
+      changed,
+      keys: { added: keyAdded, removed: keyRemoved, changed: keyChanged },
+    }
+  }
+
+  /**
+   * Roll back node state using recorded deltas in `mem_rev`.
+   * If newer revisions exist after `revId`, reverts those strictly after `revId` in reverse
+   * order so state matches `revId`. If `revId` is the newest revision, applies the inverse of
+   * `revId`'s own delta.
+   */
+  rollbackMemRev(scope, revId) {
+    const target = this.db.prepare('SELECT rowid, * FROM mem_rev WHERE id=? AND scope=?').get(revId, scope)
+    if (!target) throw new Error(`Revision not found in scope ${scope}: ${revId}`)
+    const afterRows = this.db.prepare(
+      'SELECT rowid, * FROM mem_rev WHERE scope=? AND (created_at > ? OR (created_at = ? AND rowid > ?)) ORDER BY created_at DESC, rowid DESC'
+    ).all(scope, target.created_at, target.created_at, target.rowid)
+
+    const mode = afterRows.length > 0 ? 'after' : 'inverse'
+    const toRevert = afterRows.length > 0 ? afterRows : [target]
+
+    const applyNodeBefore = (nodeId, before) => {
+      if (before === null) {
+        this.db.prepare('DELETE FROM mention WHERE scope=? AND node=?').run(scope, nodeId)
+        this.db.prepare('DELETE FROM edge WHERE scope=? AND (src=? OR dst=?)').run(scope, nodeId, nodeId)
+        this.db.prepare('DELETE FROM node_vec WHERE node_id=?').run(nodeId)
+        const del = this.db.prepare('DELETE FROM node WHERE id=? AND scope=?').run(nodeId, scope)
+        return { deleted: Number(del.changes || 0), restored: 0 }
+      }
+      if (!before || typeof before !== 'object') return { deleted: 0, restored: 0 }
+      const existing = this.db.prepare('SELECT id FROM node WHERE id=? AND scope=?').get(nodeId, scope)
+      if (existing) {
+        const sets = []
+        const args = []
+        for (const col of RESTORABLE_NODE_COLS) {
+          if (!(col in before)) continue
+          sets.push(`${col}=?`)
+          const val = before[col]
+          if (col === 'terms' && Array.isArray(val)) args.push(JSON.stringify(val))
+          else args.push(val === undefined ? null : val)
+        }
+        if ('claim' in before && !('terms' in before) && typeof before.claim === 'string') {
+          sets.push('terms=?')
+          args.push(JSON.stringify(termSet(before.claim, NODE_TERMS)))
+        }
+        if (!sets.length) return { deleted: 0, restored: 0 }
+        args.push(nodeId, scope)
+        const upd = this.db.prepare(`UPDATE node SET ${sets.join(', ')} WHERE id=? AND scope=?`).run(...args)
+        if ('claim' in before && typeof before.claim === 'string') {
+          this.indexMentions([{ id: nodeId, scope, claim: before.claim }])
+        }
+        return { deleted: 0, restored: Number(upd.changes || 0) }
+      }
+      if (before.kind && before.claim) {
+        const now = this.now()
+        const claim = String(before.claim)
+        const termsVal = Array.isArray(before.terms)
+          ? JSON.stringify(before.terms)
+          : (typeof before.terms === 'string' ? before.terms : JSON.stringify(termSet(claim, NODE_TERMS)))
+        const validFrom = before.valid_from ?? now
+        this.db.prepare(`INSERT INTO node(
+          id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
+          weight,support,hits,state,created,seen,session,salience,turn,
+          superseded_by,branch,paths_glob,git_sha,event_time,stale_check,q_value,helpful,harmful,last_helpful_at,context_text,
+          status,stress_reason,symbol_hash,lobe_id,compiled_guardrail)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(
+            nodeId, scope, String(before.kind), claim, termsVal,
+            before.anchor ?? null, before.hash ?? null, before.source ?? null, Number(before.seq ?? 0),
+            before.pin ? 1 : 0, validFrom, before.valid_to ?? null, before.recorded_at ?? now,
+            Number(before.weight ?? 1), Number(before.support ?? 1), Number(before.hits ?? 0),
+            before.state ?? 'active', before.created ?? now, before.seen ?? now,
+            before.session ?? null, Number(before.salience ?? 0), before.turn ?? null,
+            before.superseded_by ?? null, before.branch ?? '*', before.paths_glob ?? null, before.git_sha ?? null,
+            before.event_time ?? validFrom, before.stale_check ? 1 : 0, Number(before.q_value ?? 0.5),
+            Number(before.helpful ?? 0), Number(before.harmful ?? 0), before.last_helpful_at ?? null,
+            before.context_text ?? buildContextText(before),
+            before.status ?? 'healthy', before.stress_reason ?? null, before.symbol_hash ?? null,
+            before.lobe_id ?? null, before.compiled_guardrail ? 1 : 0,
+          )
+        this.indexMentions([{ id: nodeId, scope, claim }])
+        return { deleted: 0, restored: 1 }
+      }
+      return { deleted: 0, restored: 0 }
+    }
+
+    return this.tx(() => {
+      let restored = 0
+      let deleted = 0
+      for (const rev of toRevert) {
+        const delta = parseJsonStrict(rev.delta_blob)
+        if (!delta || typeof delta !== 'object') continue
+        if (Array.isArray(delta.nodes)) {
+          for (let i = delta.nodes.length - 1; i >= 0; i--) {
+            const entry = delta.nodes[i]
+            if (!entry?.id || !('before' in entry)) continue
+            const res = applyNodeBefore(entry.id, entry.before)
+            restored += res.restored
+            deleted += res.deleted
+          }
+        } else if (delta.id && 'before' in delta) {
+          const res = applyNodeBefore(delta.id, delta.before)
+          restored += res.restored
+          deleted += res.deleted
+        }
+        if (Array.isArray(delta.created)) {
+          for (const nodeId of delta.created) {
+            if (!nodeId) continue
+            deleted += applyNodeBefore(nodeId, null).deleted
+          }
+        }
+        if (Array.isArray(delta.retired)) {
+          for (const nodeId of delta.retired) {
+            if (!nodeId) continue
+            restored += applyNodeBefore(nodeId, { state: 'active', valid_to: null }).restored
+          }
+        }
+      }
+      const changes = restored + deleted
+      if (changes > 0) this.bumpGraphEpoch()
+      return {
+        ok: true,
+        revId,
+        mode,
+        revertedRevs: toRevert.map(r => r.id),
+        restored,
+        deleted,
+        changes,
+      }
+    })
+  }
+
+  /** WAL-safe single-file snapshot using SQLite `VACUUM INTO`. */
+  snapshotTo(destPath) {
+    if (!destPath || typeof destPath !== 'string') {
+      throw new Error('destPath must be a non-empty string')
+    }
+    const trimmed = destPath.trim()
+    if (!trimmed) throw new Error('destPath must be a non-empty string')
+    if (trimmed.toLowerCase() === ':memory:') {
+      throw new Error("Cannot snapshot to ':memory:'")
+    }
+    const resolved = resolve(trimmed)
+    if (this.dbPath && this.dbPath !== ':memory:' && resolve(this.dbPath) === resolved) {
+      throw new Error('Snapshot destination cannot match the active database path')
+    }
+    mkdirSync(dirname(resolved), { recursive: true })
+    if (existsSync(resolved)) unlinkSync(resolved)
+    const sqlitePath = resolved.replaceAll('\\', '/').replace(/'/g, "''")
+    this.db.exec(`VACUUM INTO '${sqlitePath}'`)
+    return resolved
+  }
+
+  // -- Plane 1 working_frame CRUD (v11) ------------------------------------
+
+  getWorkingFrame(scope, session) {
+    const row = this.db.prepare('SELECT * FROM working_frame WHERE scope=? AND session=?').get(scope, String(session))
+    if (!row) return null
+    return {
+      scope: row.scope,
+      session: row.session,
+      goal: row.goal ?? '',
+      dead_ends: parseJson(row.dead_ends, []),
+      hypotheses: parseJson(row.hypotheses, []),
+      active_surface: parseJson(row.active_surface, []),
+      updated_at: Number(row.updated_at),
+    }
+  }
+
+  upsertWorkingFrame(scope, session, frame = {}) {
+    if (!scope || !session) throw new Error('working_frame 需要 scope 和 session')
+    const sid = String(session)
+    const now = Number.isFinite(Number(frame.updated_at)) ? Number(frame.updated_at) : this.now()
+    const goal = frame.goal === null || frame.goal === undefined ? null : String(frame.goal)
+    const deadEnds = JSON.stringify(Array.isArray(frame.dead_ends) ? frame.dead_ends : [])
+    const hypotheses = JSON.stringify(Array.isArray(frame.hypotheses) ? frame.hypotheses : [])
+    const activeSurface = JSON.stringify(Array.isArray(frame.active_surface) ? frame.active_surface : [])
+    this.db.prepare(`INSERT INTO working_frame(scope, session, goal, dead_ends, hypotheses, active_surface, updated_at)
+      VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(scope, session) DO UPDATE SET
+        goal=excluded.goal,
+        dead_ends=excluded.dead_ends,
+        hypotheses=excluded.hypotheses,
+        active_surface=excluded.active_surface,
+        updated_at=excluded.updated_at`)
+      .run(scope, sid, goal, deadEnds, hypotheses, activeSurface, now)
+    return this.getWorkingFrame(scope, sid)
+  }
+
+  // -- antibody CRUD (v11) -------------------------------------------------
+
+  listAntibodies(scope) {
+    return this.db.prepare('SELECT * FROM antibody WHERE scope=? ORDER BY hits DESC, q_value DESC, updated_at DESC')
+      .all(scope)
+      .map(row => ({
+        id: row.id,
+        scope: row.scope,
+        err_sig_hi: Number(row.err_sig_hi),
+        err_sig_lo: Number(row.err_sig_lo),
+        paths_glob: row.paths_glob ?? null,
+        root_cause: row.root_cause,
+        fix_recipe: row.fix_recipe,
+        git_sha: row.git_sha ?? null,
+        q_value: Number(row.q_value),
+        hits: Number(row.hits),
+        updated_at: Number(row.updated_at),
+      }))
+  }
+
+  upsertAntibody(scope, entry = {}) {
+    if (!scope || typeof scope !== 'string') throw new Error('antibody 需要 scope')
+    const key = entry.id ? String(entry.id) : id()
+    const hi = Number(entry.err_sig_hi ?? entry.errSigHi ?? 0) | 0
+    const lo = Number(entry.err_sig_lo ?? entry.errSigLo ?? 0) | 0
+    const pathsGlob = entry.paths_glob ?? entry.pathsGlob ?? null
+    const rootCause = String(entry.root_cause ?? entry.rootCause ?? '')
+    const fixRecipe = String(entry.fix_recipe ?? entry.fixRecipe ?? '')
+    if (!rootCause || !fixRecipe) throw new Error('antibody 需要 root_cause 和 fix_recipe')
+    const gitSha = entry.git_sha ?? entry.gitSha ?? null
+    const rawQ = entry.q_value ?? entry.qValue ?? 0.85
+    const qValue = Math.max(0.05, Math.min(1.0, Number.isFinite(Number(rawQ)) ? Number(rawQ) : 0.85))
+    const hits = Math.max(0, Math.floor(Number(entry.hits ?? 0) || 0))
+    const updatedAt = Number.isFinite(Number(entry.updated_at ?? entry.updatedAt))
+      ? Number(entry.updated_at ?? entry.updatedAt)
+      : this.now()
+
+    this.db.prepare(`INSERT INTO antibody(
+      id, scope, err_sig_hi, err_sig_lo, paths_glob, root_cause, fix_recipe, git_sha, q_value, hits, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        scope=excluded.scope,
+        err_sig_hi=excluded.err_sig_hi,
+        err_sig_lo=excluded.err_sig_lo,
+        paths_glob=excluded.paths_glob,
+        root_cause=excluded.root_cause,
+        fix_recipe=excluded.fix_recipe,
+        git_sha=excluded.git_sha,
+        q_value=excluded.q_value,
+        hits=excluded.hits,
+        updated_at=excluded.updated_at`)
+      .run(key, scope, hi, lo, pathsGlob, rootCause, fixRecipe, gitSha, qValue, hits, updatedAt)
+    const row = this.db.prepare('SELECT * FROM antibody WHERE id=?').get(key)
+    return {
+      id: row.id,
+      scope: row.scope,
+      err_sig_hi: Number(row.err_sig_hi),
+      err_sig_lo: Number(row.err_sig_lo),
+      paths_glob: row.paths_glob ?? null,
+      root_cause: row.root_cause,
+      fix_recipe: row.fix_recipe,
+      git_sha: row.git_sha ?? null,
+      q_value: Number(row.q_value),
+      hits: Number(row.hits),
+      updated_at: Number(row.updated_at),
+    }
+  }
+
+  touchAntibody(antibodyId, now = this.now()) {
+    const changes = this.db.prepare('UPDATE antibody SET hits=hits+1, updated_at=? WHERE id=?')
+      .run(Number(now), String(antibodyId)).changes ?? 0
+    if (!changes) return null
+    const row = this.db.prepare('SELECT * FROM antibody WHERE id=?').get(String(antibodyId))
+    return row ? {
+      id: row.id,
+      scope: row.scope,
+      err_sig_hi: Number(row.err_sig_hi),
+      err_sig_lo: Number(row.err_sig_lo),
+      paths_glob: row.paths_glob ?? null,
+      root_cause: row.root_cause,
+      fix_recipe: row.fix_recipe,
+      git_sha: row.git_sha ?? null,
+      q_value: Number(row.q_value),
+      hits: Number(row.hits),
+      updated_at: Number(row.updated_at),
+    } : null
+  }
+
+  // -- GNG topology overlay CRUD (v11) -------------------------------------
+
+  getGngUnits(scope, branchId = '*', { includeTombstoned = false } = {}) {
+    const chain = this.resolveBranchChain(scope, branchId)
+    const seen = new Set()
+    const result = []
+    const stmt = this.db.prepare('SELECT * FROM gng_unit WHERE scope=? AND branch_id=?')
+    for (const bId of chain) {
+      for (const row of stmt.all(scope, bId)) {
+        if (seen.has(row.id)) continue
+        seen.add(row.id)
+        if (row.tombstone && !includeTombstoned) continue
+        result.push({
+          scope: row.scope,
+          branch_id: row.branch_id,
+          id: row.id,
+          label: row.label,
+          vector: fromFloat32Blob(row.vector),
+          error: Number(row.error || 0),
+          member_count: Number(row.member_count || 0),
+          tombstone: Boolean(row.tombstone),
+          created_at: Number(row.created_at),
+          updated_at: Number(row.updated_at),
+        })
+      }
+    }
+    return result
+  }
+
+  upsertGngUnit(scope, branchId = '*', unit = {}) {
+    if (!scope || !unit?.id) throw new Error('gng_unit 需要 scope 和 unit.id')
+    const bId = String(branchId ?? '*').trim() || '*'
+    const now = this.now()
+    const f32 = toFloat32Array(unit.vector) ?? new Float32Array(0)
+    const blob = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength)
+    const label = String(unit.label ?? unit.id)
+    const error = Number(unit.error ?? 0)
+    const memberCount = Number(unit.member_count ?? unit.memberCount ?? 0)
+    const tombstone = unit.tombstone ? 1 : 0
+    const createdAt = Number(unit.created_at ?? unit.createdAt ?? now)
+    const updatedAt = Number(unit.updated_at ?? unit.updatedAt ?? now)
+    this.db.prepare(`INSERT INTO gng_unit(
+      scope, branch_id, id, label, vector, error, member_count, tombstone, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(scope, branch_id, id) DO UPDATE SET
+        label=excluded.label,
+        vector=excluded.vector,
+        error=excluded.error,
+        member_count=excluded.member_count,
+        tombstone=excluded.tombstone,
+        created_at=excluded.created_at,
+        updated_at=excluded.updated_at`)
+      .run(scope, bId, String(unit.id), label, blob, error, memberCount, tombstone, createdAt, updatedAt)
+    return {
+      scope,
+      branch_id: bId,
+      id: String(unit.id),
+      label,
+      vector: f32,
+      error,
+      member_count: memberCount,
+      tombstone: Boolean(tombstone),
+      created_at: createdAt,
+      updated_at: updatedAt,
+    }
+  }
+
+  getGngEdges(scope, branchId = '*', { includeTombstoned = false } = {}) {
+    const chain = this.resolveBranchChain(scope, branchId)
+    const seen = new Set()
+    const result = []
+    const stmt = this.db.prepare('SELECT * FROM gng_edge WHERE scope=? AND branch_id=?')
+    for (const bId of chain) {
+      for (const row of stmt.all(scope, bId)) {
+        const key = `${row.source_id}\u0000${row.target_id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        if (row.tombstone && !includeTombstoned) continue
+        result.push({
+          scope: row.scope,
+          branch_id: row.branch_id,
+          source_id: row.source_id,
+          target_id: row.target_id,
+          age: Number(row.age || 0),
+          tombstone: Boolean(row.tombstone),
+          updated_at: Number(row.updated_at),
+        })
+      }
+    }
+    return result
+  }
+
+  upsertGngEdge(scope, branchId = '*', edge = {}) {
+    const srcRaw = edge.source_id ?? edge.sourceId
+    const dstRaw = edge.target_id ?? edge.targetId
+    if (!scope || !srcRaw || !dstRaw) throw new Error('gng_edge 需要 scope, source_id, target_id')
+    const bId = String(branchId ?? '*').trim() || '*'
+    const [a, b] = String(srcRaw) <= String(dstRaw)
+      ? [String(srcRaw), String(dstRaw)]
+      : [String(dstRaw), String(srcRaw)]
+    const age = Number(edge.age ?? 0)
+    const tombstone = edge.tombstone ? 1 : 0
+    const updatedAt = Number(edge.updated_at ?? edge.updatedAt ?? this.now())
+    this.db.prepare(`INSERT INTO gng_edge(
+      scope, branch_id, source_id, target_id, age, tombstone, updated_at)
+      VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(scope, branch_id, source_id, target_id) DO UPDATE SET
+        age=excluded.age,
+        tombstone=excluded.tombstone,
+        updated_at=excluded.updated_at`)
+      .run(scope, bId, a, b, age, tombstone, updatedAt)
+    return {
+      scope,
+      branch_id: bId,
+      source_id: a,
+      target_id: b,
+      age,
+      tombstone: Boolean(tombstone),
+      updated_at: updatedAt,
+    }
   }
 
   memoryStats(scope) {

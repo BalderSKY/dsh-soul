@@ -1,7 +1,8 @@
 import { bounded, entities as entitySet, hash, id, oneLine, redact, terms as termSet, NODE_TERMS } from './util.js'
 import { runSelfHealingGC } from './graph-memory.js'
-import { buildNodeContextText, consolidate, fileFingerprint, mergeDuplicates, verifyArtifacts } from './memory.js'
+import { buildNodeContextText, consolidate, fileFingerprint, mergeDuplicates, readSourceFile, verifyArtifacts } from './memory.js'
 import { syncMirror } from './mirror.js'
+import { GngTopology } from './gng.js'
 
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\)/g
 const ERROR_LINE_RE = /(?:error|err!|exception|failed|fail\b|fatal|panic|traceback|assertionerror|syntaxerror|typeerror|referenceerror|enoent|enospc|econnrefused|exit\s+code\s*[1-9]|^\s*at\s+\S+\s*\(|✖|✗)/i
@@ -485,6 +486,64 @@ function buildDreamPrompt(sensory, neighbors, branch) {
  *   single batched prompt returning structured JSON deltas (`ADD/UPDATE/INVALIDATE/LINK` +
  *   phase-typed `strategy` cards), strictly respecting tombstones and `dryRun`.
  */
+const FORBIDDEN_PKG_RE = /(?:改用|必须使?用|只使?用|switch(?:ed)?\s+to|must\s+use|only\s+use)\s+(pnpm|yarn|bun|npm)\b/i
+const FORBIDDEN_GLOB_RE = /(?:禁止修改|不要修改|不要编辑|do\s+not\s+(?:edit|modify|write)|never\s+(?:edit|modify|write))\s+[`']?([A-Za-z0-9._*/-]+(?:\/[A-Za-z0-9._*/-]*)+)[`']?/i
+
+/**
+ * Opt-in deterministic guardrail compiler (`experimental.guardrailCompile`).
+ * Detects high-Q / pinned deterministic rules (forbidden package manager or forbidden write glob)
+ * and persists compiled rule specs in `meta` (`guardrails:<scope>`) while flagging `compiled_guardrail=1`.
+ */
+export function compileDeterministicGuardrails(store, scope, { minQ = 0.75 } = {}) {
+  if (!store || !scope || typeof store.setNodeCompiledGuardrail !== 'function') return []
+  const nodes = store.activeNodes(scope, 200)
+  const compiled = []
+  for (const node of nodes) {
+    if (!node || node.state !== 'active' || node.valid_to != null) continue
+    const q = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
+    if (!(node.pin || q >= minQ)) continue
+    if (node.kind !== 'constraint' && node.kind !== 'decision' && node.kind !== 'procedural') continue
+    const claim = String(node.claim ?? '')
+    const pkgMatch = FORBIDDEN_PKG_RE.exec(claim)
+    if (pkgMatch) {
+      const preferred = pkgMatch[1].toLowerCase()
+      const forbidden = ['npm', 'pnpm', 'yarn', 'bun'].filter(m => m !== preferred)
+      compiled.push({ nodeId: node.id, type: 'pkg_manager', preferred, forbidden, claim: bounded(oneLine(claim), 120) })
+      store.setNodeCompiledGuardrail(node.id, 1)
+      continue
+    }
+    const globMatch = FORBIDDEN_GLOB_RE.exec(claim)
+    if (globMatch && globMatch[1]) {
+      const rawGlob = globMatch[1].replaceAll('\\', '/')
+      const glob = rawGlob.endsWith('/') ? `${rawGlob}**` : rawGlob
+      compiled.push({ nodeId: node.id, type: 'forbidden_write_glob', glob, claim: bounded(oneLine(claim), 120) })
+      store.setNodeCompiledGuardrail(node.id, 1)
+    }
+  }
+  if (typeof store.writeMeta === 'function') {
+    store.writeMeta(`guardrails:${scope}`, JSON.stringify(compiled))
+  }
+  return compiled
+}
+
+function captureNodeSnapshots(store, scope, limit = 500) {
+  const rows = store.activeNodes(scope, limit)
+  const map = new Map()
+  for (const n of rows) {
+    map.set(n.id, {
+      id: n.id,
+      state: n.state,
+      valid_to: n.valid_to ?? null,
+      superseded_by: n.superseded_by ?? null,
+      q_value: Number.isFinite(Number(n.q_value)) ? Number(n.q_value) : 0.5,
+      pin: n.pin ? 1 : 0,
+      branch: n.branch ?? '*',
+      status: n.status ?? 'healthy',
+    })
+  }
+  return map
+}
+
 export async function runDream({
   store,
   scope,
@@ -496,6 +555,7 @@ export async function runDream({
   llm = null,
   budget = null,
   dryRun = false,
+  experimental = null,
   now = typeof store?.now === 'function' ? store.now() : Date.now(),
   leaseTtlMs = DEFAULT_LEASE_TTL_MS,
 } = {}) {
@@ -519,6 +579,11 @@ export async function runDream({
   }
 
   try {
+    // --- Snapshot before Stage 1 for mem_rev delta tracking ---
+    const beforeSnap = (!dryRun && typeof store.recordMemRev === 'function')
+      ? captureNodeSnapshots(store, scope)
+      : null
+
     // --- Stage 1: Deterministic Dream (0 LLM, ALWAYS runs) ---
     const sensory = sensoryFilter(recentEvents)
     const workflows = mineRecurringWorkflows(store, scope)
@@ -528,13 +593,33 @@ export async function runDream({
     let gc = { retired: [], ids: [], qDemoted: [], fadeRetired: [] }
     let staleArtifacts = []
     let mirror = null
+    let lobeSummaries = []
+    let compiledGuardrails = []
 
     if (!dryRun) {
       merged = mergeDuplicates(store, scope)
       consolidated = consolidate(store, scope)
       gc = runSelfHealingGC(store, scope, now)
       if (root) {
-        staleArtifacts = verifyArtifacts(store, scope, rel => fileFingerprint(root, rel), { limit: 40 })
+        staleArtifacts = verifyArtifacts(store, scope, rel => fileFingerprint(root, rel), {
+          limit: 40,
+          readSource: rel => readSourceFile(root, rel),
+        })
+      }
+      // GNG lobe-clustered distillation (0 LLM)
+      if (typeof store.getGngUnits === 'function') {
+        try {
+          const gng = new GngTopology(store)
+          const active = store.activeNodes(scope, 500, { branch: activeBranch === '*' ? null : activeBranch })
+          lobeSummaries = gng.lobeSummaries(scope, activeBranch, active, { maxPerLobe: 4 })
+          if (lobeSummaries.length) {
+            store.writeMeta(`lobe_summaries:${scope}`, JSON.stringify(lobeSummaries))
+          }
+        } catch { /* non-fatal */ }
+      }
+      // Opt-in deterministic guardrail compiler
+      if (experimental?.guardrailCompile === true) {
+        compiledGuardrails = compileDeterministicGuardrails(store, scope)
       }
       if (mirrorPath) {
         mirror = syncMirror({ filePath: mirrorPath, store, scope, branch: activeBranch, gitSha })
@@ -550,6 +635,8 @@ export async function runDream({
       gc,
       staleArtifacts,
       workflows,
+      lobeSummaries,
+      compiledGuardrails,
       mirror,
     }
 
@@ -694,13 +781,74 @@ export async function runDream({
       }
     }
 
+    let memRev = null
     if (!dryRun) {
+      if (beforeSnap && typeof store.recordMemRev === 'function') {
+        const afterSnap = captureNodeSnapshots(store, scope)
+        const changedNodes = []
+        const retiredIds = []
+        const createdIds = []
+        for (const [nid, before] of beforeSnap) {
+          const after = afterSnap.get(nid)
+          if (!after) {
+            const currentRow = store.nodeRow?.(nid)
+            if (currentRow?.state === 'retired') retiredIds.push(nid)
+            changedNodes.push({
+              id: nid,
+              before,
+              after: currentRow ? {
+                id: nid,
+                state: currentRow.state,
+                valid_to: currentRow.valid_to ?? null,
+                superseded_by: currentRow.superseded_by ?? null,
+                q_value: currentRow.q_value,
+                pin: currentRow.pin ? 1 : 0,
+                branch: currentRow.branch ?? '*',
+                status: currentRow.status ?? 'healthy',
+              } : null,
+            })
+          } else if (
+            before.state !== after.state
+            || before.valid_to !== after.valid_to
+            || before.q_value !== after.q_value
+            || before.pin !== after.pin
+            || before.branch !== after.branch
+            || before.status !== after.status
+          ) {
+            changedNodes.push({ id: nid, before, after })
+          }
+        }
+        for (const [nid, after] of afterSnap) {
+          if (!beforeSnap.has(nid)) {
+            createdIds.push(nid)
+            changedNodes.push({ id: nid, before: null, after })
+          }
+        }
+        const prevRevs = typeof store.listMemRevs === 'function' ? store.listMemRevs(scope, 1) : []
+        const parent = prevRevs[0]?.id ?? null
+        memRev = store.recordMemRev(scope, {
+          parent,
+          reason: stage2.ran ? 'auto-dream-stage2' : 'auto-dream',
+          delta: {
+            nodes: changedNodes,
+            created: createdIds,
+            retired: retiredIds,
+            merged: stage1.merged,
+            gcRetired: stage1.gc.ids.length,
+            staleArtifacts: stage1.staleArtifacts.length,
+            lobes: stage1.lobeSummaries.length,
+          },
+        })
+      }
+
       store.writeMeta(`last_dream:${scope}`, JSON.stringify({
         at: now,
         stage: stage2.ran ? 'stage1+stage2' : 'stage1',
         merged: stage1.merged,
         retired: stage1.gc.ids.length,
         workflows: stage1.workflows.length,
+        lobes: stage1.lobeSummaries.length,
+        memRev: memRev?.id ?? null,
       }))
     }
 
@@ -708,6 +856,7 @@ export async function runDream({
       ok: true,
       dryRun: Boolean(dryRun),
       stage: stage2.ran ? 'stage1+stage2' : 'stage1',
+      memRev,
       stage1,
       stage2,
     }
@@ -733,6 +882,7 @@ export class DreamScheduler {
     mirrorPath = null,
     llm = null,
     budget = null,
+    experimental = null,
     idleMs = DEFAULT_IDLE_MS,
     minTurns = DEFAULT_MIN_TURNS,
     minSalienceEvents = DEFAULT_MIN_SALIENCE,
@@ -748,6 +898,7 @@ export class DreamScheduler {
     this.mirrorPath = mirrorPath
     this.llm = llm
     this.budget = budget
+    this.experimental = experimental
     this.idleMs = Math.max(10, Number(idleMs) || DEFAULT_IDLE_MS)
     this.minTurns = Math.max(1, Number(minTurns) || DEFAULT_MIN_TURNS)
     this.minSalienceEvents = Math.max(1, Number(minSalienceEvents) || DEFAULT_MIN_SALIENCE)
@@ -809,6 +960,7 @@ export class DreamScheduler {
           recentEvents: eventsSnapshot,
           llm: this.llm,
           budget: this.budget,
+          experimental: this.experimental,
           now: this.now(),
           ...overrides,
         })

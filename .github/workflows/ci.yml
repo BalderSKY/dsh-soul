@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: ['0.2.0-rc.2', '0.2.1-rc.2']
+        dsh: ['0.2.0-rc.2', '0.2.1-rc.2', '0.3.0-rc.5', '0.4.0-rc.1']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

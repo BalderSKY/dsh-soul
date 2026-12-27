@@ -23,9 +23,9 @@ import { normalize } from './src/skeleton.js'
 import {
   MemoryBuffer, capture, projectionText, buildFrozenL0, buildNodeContextText,
   recall, neighbourhood, consolidate, recordLookup, recordHandoff, recordCorrection,
-  mergeDuplicates, view, fileFingerprint, promoteTurn, noteUse, noteTurnUse, wireTurn,
+  mergeDuplicates, view, fileFingerprint, readSourceFile, promoteTurn, noteUse, noteTurnUse, wireTurn,
   reconsolidate, recentlyTouched, verifyArtifacts, verifyTouchedFiles, attributeTurnReward,
-  driftContext, cuesOf, lastRecallTrace, setLastRecallTrace,
+  driftContext, cuesOf, lastRecallTrace, setLastRecallTrace, healNode,
 } from './src/memory.js'
 import { memoryView, explain, retire, restore, periphery, updateQ, runSelfHealingGC } from './src/graph-memory.js'
 import { listTopics, expandTopic } from './src/topics.js'
@@ -37,8 +37,14 @@ import { createComponents, createSkillProvider, disposeComponentPool, cwdForAgen
 import { assertVerifier, validationSettings } from './src/validation.js'
 import { runChecks } from './src/probe.js'
 import { defaultMirrorPath, repoMirrorPath, syncMirror, readRepoAxioms, exportAgentsMd } from './src/mirror.js'
-import { formatStatus, formatRecall, formatWhy, formatDoctor, formatEvolveDiff } from './src/format.js'
+import {
+  formatStatus, formatRecall, formatWhy, formatDoctor, formatEvolveDiff,
+  formatMemRevs, formatMemRevDiff, formatBranches,
+} from './src/format.js'
 import { runDream, DreamScheduler, recordWorkflowTrace } from './src/dream.js'
+import { createReflexSessionState, collectReflexHints, formatReflexBlock } from './src/reflex.js'
+import { matchAntibody, recordAntibody, formatAntibodyHint } from './src/antibody.js'
+import { emptyWorkingFrame, extractWorkingFrameDelta, mergeWorkingFrame } from './src/working-frame.js'
 
 export const name = 'dsh-soul'
 export const inject = ['tools', 'systemPrompt', 'commands']
@@ -99,6 +105,9 @@ export function settings(input = {}) {
     checks: Array.isArray(input.checks) ? input.checks : [],
     validationTrials: validationSettings(input).trials,
     budget: budgetSettings(input),
+    experimental: {
+      guardrailCompile: boolean(input.experimental?.guardrailCompile, false, 'experimental.guardrailCompile'),
+    },
     dream: {
       enabled: boolean(input.dream?.enabled, isV3, 'dream.enabled'),
       idleMs: integer(input.dream?.idleMs, 5 * 60_000, 10, 3_600_000, 'dream.idleMs'),
@@ -155,7 +164,7 @@ const HELP = `DSH Soul — 真实宿主 harness 演化（单变量编辑 / 真�
 
 记忆默认开启，演化默认关闭。演化需显式配置 mode: 'evolve' 或 evolution.enabled: true 与 provider/model；旧 enabled 仍作为演化开关。`
 
-const SOUL_HELP = `## dsh-soul v3.0 Commands
+const SOUL_HELP = `## dsh-soul v3.5 Commands
 - \`/soul\` | \`/soul status\` — concise status (mode, scope/branch, node counts, frozen L0 tokens, Auto-Dream, watch)
 - \`/soul why\` — glass-box provenance & score breakdown (BM25 | PPR | Decay A | Utility Q) of last recall
 - \`/soul add <claim> [--pin] [--glob <g>] [--branch]\` — add a human memory node
@@ -164,6 +173,10 @@ const SOUL_HELP = `## dsh-soul v3.0 Commands
 - \`/soul forget <id> [reason]\` — retire & create an anti-relearning tombstone
 - \`/soul restore <id>\` — restore a retired/tombstoned/stale node and remove its tombstone
 - \`/soul promote <id>\` — promote a branch-local memory to repo baseline (\`*\`)
+- \`/soul heal <nodeId> <correction>\` — run 2-hop Self-Heal Wave with conflict guardrails
+- \`/soul fork <branch> [label]\` | \`/soul discard <branch>\` — COW overlay branch fork/discard
+- \`/soul log [n]\` | \`/soul diff <revA> <revB>\` | \`/soul rollback <revId>\` — \`mem_rev\` delta history & rollback
+- \`/soul snapshot [path]\` — WAL-safe SQLite \`VACUUM INTO\` snapshot
 - \`/soul recall <query> [--history] [--l2]\` — compact Markdown recall table
 - \`/soul dream [--dry-run]\` — run Auto-Dream consolidation (0-LLM deterministic + optional side-LLM)
 - \`/soul sync\` — bidirectional human-wins sync with MEMORY.md mirror
@@ -338,6 +351,8 @@ export function apply(ctx, input = {}) {
   const turnContradicted = new Map() // sid -> Set<nodeId>
   const lastTestFailed = new Map() // sid -> boolean
   const dreamSchedulers = new Map() // scope -> DreamScheduler
+  const reflexStates = new Map()   // sid -> reflex session state
+  const recentErrorsBySid = new Map() // sid -> Array<{ errorText, paths, tool, at }>
 
   const invalidateFrozenL0 = (scope = null, sid = null) => {
     if (sid !== null && sid !== undefined) {
@@ -707,6 +722,7 @@ export function apply(ctx, input = {}) {
           mirrorPath: mirrorPathFor(git),
           llm: dreamLlmFor(),
           budget: evolve?.budget ?? null,
+          experimental: config.experimental,
           idleMs: config.dream.idleMs,
           minTurns: config.dream.minTurns,
           minSalienceEvents: config.dream.minSalienceEvents,
@@ -917,6 +933,7 @@ export function apply(ctx, input = {}) {
             temporal: !isLegacy,
             branch: git.branch,
             gitSha: git.gitSha,
+            embedTopology: !isLegacy,
           }))() : null
           safe('wire_turn', () => wireTurn(store, state.scope, {
             used, created: captured?.ids ?? [], turn,
@@ -959,11 +976,13 @@ export function apply(ctx, input = {}) {
 
             const recalledIds = [...(turnRecalled.get(sid) ?? [])]
             const contradictedIds = [...(turnContradicted.get(sid) ?? [])]
+            const rawTurnText = turnText(events)
             if (recalledIds.length || used.length || contradictedIds.length) {
               safe('attribute_turn_reward', () => attributeTurnReward(store, state.scope, {
                 recalled: recalledIds,
                 used,
-                entities: entitySet(turnText(events)),
+                entities: entitySet(rawTurnText),
+                citationText: rawTurnText,
                 testTransition,
                 complete: state.complete,
                 toolErrors: state.toolErrors,
@@ -973,6 +992,16 @@ export function apply(ctx, input = {}) {
             }
             turnRecalled.delete(sid)
             turnContradicted.delete(sid)
+
+            // Working-frame persistence (async-safe, dead_ends survive compaction 100%).
+            if (events.length && typeof store.getWorkingFrame === 'function' && typeof store.upsertWorkingFrame === 'function') {
+              safe('working_frame_update', () => {
+                const prevFrame = store.getWorkingFrame(state.scope, sid) ?? emptyWorkingFrame(sid)
+                const delta = extractWorkingFrameDelta(events, { currentGoal: state.text || prevFrame.goal || '' })
+                const merged = mergeWorkingFrame(prevFrame, delta)
+                store.upsertWorkingFrame(state.scope, sid, merged)
+              })()
+            }
 
             // Workflow trace recording + Auto-Dream turn notification.
             if (state.tools?.length >= 2) {
@@ -1014,8 +1043,91 @@ export function apply(ctx, input = {}) {
       completedObject.delete(sid); pendingObject.delete(sid)
       frozenL0.delete(sid); mirrorSyncedSessions.delete(sid)
       turnRecalled.delete(sid); turnContradicted.delete(sid); lastTestFailed.delete(sid)
+      reflexStates.delete(sid); recentErrorsBySid.delete(sid)
       collaboration?.end(sid)
     }))
+
+    // ---- Append-Only Reflex & SimHash Antibody on tools/post-execute (v3.5) ---
+    if (config.memory.enabled && isV3) {
+      const extractToolPaths = exec => {
+        const out = []
+        const args = exec?.args ?? exec?.input ?? {}
+        if (typeof args?.path === 'string' && args.path.trim()) out.push(args.path.trim())
+        if (typeof args?.file_path === 'string' && args.file_path.trim()) out.push(args.file_path.trim())
+        if (typeof args?.target === 'string' && args.target.trim()) out.push(args.target.trim())
+        if (Array.isArray(args?.paths)) {
+          for (const p of args.paths) if (typeof p === 'string' && p.trim()) out.push(p.trim())
+        }
+        return out
+      }
+
+      listen('tools/post-execute', async (exec, result, next) => {
+        const decision = await next()
+        if (disposed || !exec?.agent?.session || exec.agent.session.header?.origin === 'subagent') return decision
+        if (decision?.kind !== 'accept' || 'value' in (decision ?? {})) return decision
+        if (typeof exec.name === 'string' && (exec.name.startsWith('soul_') || exec.name.startsWith('evolve_'))) return decision
+
+        const notes = []
+        safe('post_execute_reflex_antibody', () => {
+          const sid = String(exec.agent.session.id)
+          const { scope, git } = describe(exec.agent)
+          const paths = extractToolPaths(exec)
+
+          // 1) Append-Only Reflex (zero prefix mutation)
+          if (paths.length) {
+            let rState = reflexStates.get(sid)
+            if (!rState) { rState = createReflexSessionState(); reflexStates.set(sid, rState) }
+            const hints = collectReflexHints(store, scope, {
+              paths,
+              branch: git.branch,
+              state: rState,
+              maxItems: 2,
+              maxTokens: 80,
+            })
+            const reflexBlock = formatReflexBlock(hints)
+            if (reflexBlock) notes.push({ type: 'text', text: reflexBlock })
+          }
+
+          // 2) SimHash Antibody immune system
+          const isErr = Boolean(result?.isError ?? decision?.isError)
+          const rawText = textBlocks(decision?.content ?? result?.content ?? [])
+          if (isErr && rawText) {
+            const matches = matchAntibody(store, scope, rawText, { paths, maxDistance: 4, limit: 1 })
+            if (matches.length) {
+              const hint = formatAntibodyHint(matches[0])
+              if (hint) notes.push({ type: 'text', text: hint })
+            }
+            let buf = recentErrorsBySid.get(sid)
+            if (!buf) recentErrorsBySid.set(sid, buf = [])
+            buf.push({ errorText: bounded(rawText, 1200), paths, tool: exec.name ?? 'tool', at: Date.now() })
+            if (buf.length > 8) buf.splice(0, buf.length - 8)
+          } else if (!isErr) {
+            const buf = recentErrorsBySid.get(sid)
+            if (buf?.length) {
+              const pathSet = new Set(paths.map(p => p.replaceAll('\\', '/').toLowerCase()))
+              const matchIdx = buf.findIndex(entry =>
+                (pathSet.size > 0 && entry.paths.some(p => pathSet.has(p.replaceAll('\\', '/').toLowerCase())))
+                || (entry.tool === (exec.name ?? 'tool') && pathSet.size === 0 && entry.paths.length === 0))
+              if (matchIdx >= 0) {
+                const [resolved] = buf.splice(matchIdx, 1)
+                const fixRecipe = bounded(oneLine(rawText || `${exec.name ?? 'tool'} succeeded`), 200)
+                const cause = bounded(oneLine(resolved.errorText), 160)
+                recordAntibody(store, scope, {
+                  errorText: resolved.errorText,
+                  rootCause: cause,
+                  fixRecipe,
+                  pathsGlob: resolved.paths[0] ?? null,
+                  gitSha: git.gitSha ?? null,
+                })
+              }
+            }
+          }
+        })()
+
+        if (!notes.length) return decision
+        return { ...decision, content: [...(decision.content ?? result?.content ?? []), ...notes] }
+      })
+    }
 
     // ---- harness & memory system prompt injection -------------------------
     const registerPrompt = opts => typeof ctx.systemPrompt?.section === 'function'
@@ -1645,7 +1757,7 @@ export function apply(ctx, input = {}) {
     // ---- unified /soul CLI command (registered in ALL modes) --------------
     disposers.push(ctx.commands.register({
       name: 'soul', description: '统一记忆与演化控制面：状态、CRUD、溯源、Auto-Dream、MEMORY.md 镜像与自检',
-      input: { hint: 'status / why / add / edit / pin / unpin / forget / restore / promote / recall / dream / sync / init --repo / export-agents / doctor / evolve' },
+      input: { hint: 'status / why / add / edit / pin / unpin / forget / restore / promote / heal / fork / discard / log / diff / rollback / snapshot / recall / dream / sync / init --repo / export-agents / doctor / evolve' },
       recordInput: false,
       handler: trackedCommand(async ({ agent, rawInput, signal }) => {
         try {
@@ -1868,6 +1980,93 @@ export function apply(ctx, input = {}) {
             return { kind: 'success', text: `Promoted \`${id}\` from branch \`${oldBranch}\` to repo baseline (\`*\`).` }
           }
 
+          if (verb === 'fork') {
+            const [branchName, ...labelParts] = args
+            if (!branchName) {
+              const branches = typeof store.listBranches === 'function' ? store.listBranches(scope) : []
+              return { kind: 'success', text: formatBranches(branches, git.branch) }
+            }
+            if (typeof store.forkBranch !== 'function') return { kind: 'error', text: '当前存储不支持 COW 分支。' }
+            const label = labelParts.join(' ').trim() || null
+            const res = store.forkBranch(scope, branchName, git.branch || '*', label)
+            invalidateFrozenL0(scope)
+            emitTelemetry(sid, scope)
+            return { kind: 'success', text: `Forked branch \`${res.branch_id ?? branchName}\` from \`${res.parent_branch_id ?? git.branch ?? '*'}\`${label ? ` (${label})` : ''}.` }
+          }
+
+          if (verb === 'discard') {
+            const branchName = args[0]
+            if (!branchName) return { kind: 'error', text: '用法：/soul discard <branch>' }
+            if (typeof store.discardBranch !== 'function') return { kind: 'error', text: '当前存储不支持 COW 分支。' }
+            const res = store.discardBranch(scope, branchName)
+            invalidateFrozenL0(scope)
+            emitTelemetry(sid, scope)
+            return {
+              kind: 'success',
+              text: `Discarded branch \`${branchName}\` (deleted ${res.deletedNodes} nodes, ${res.deletedEdges} edges, ${res.deletedGngUnits} lobes).`,
+            }
+          }
+
+          if (verb === 'log') {
+            const limit = Math.max(1, Math.min(100, Number(args[0]) || 20))
+            if (typeof store.listMemRevs !== 'function') return { kind: 'error', text: '当前存储不支持 mem_rev。' }
+            return { kind: 'success', text: formatMemRevs(store.listMemRevs(scope, limit)) }
+          }
+
+          if (verb === 'diff') {
+            const [revA, revB] = args
+            if (!revA || !revB) return { kind: 'error', text: '用法：/soul diff <revA> <revB>' }
+            if (typeof store.diffMemRevs !== 'function') return { kind: 'error', text: '当前存储不支持 mem_rev diff。' }
+            return { kind: 'success', text: formatMemRevDiff(store.diffMemRevs(revA, revB)) }
+          }
+
+          if (verb === 'rollback') {
+            const revId = args[0]
+            if (!revId) return { kind: 'error', text: '用法：/soul rollback <revId>' }
+            if (typeof store.rollbackMemRev !== 'function') return { kind: 'error', text: '当前存储不支持 mem_rev rollback。' }
+            const res = store.rollbackMemRev(scope, revId)
+            invalidateFrozenL0(scope)
+            emitTelemetry(sid, scope)
+            return {
+              kind: res?.ok ? 'success' : 'error',
+              text: res?.ok
+                ? `Rolled back to \`${revId}\` (mode=${res.mode}, restored=${res.restored}, deleted=${res.deleted}, revertedRevs=${res.revertedRevs}).`
+                : `Rollback failed for \`${revId}\`.`,
+            }
+          }
+
+          if (verb === 'snapshot') {
+            if (typeof store.snapshotTo !== 'function') return { kind: 'error', text: '当前存储不支持 snapshotTo。' }
+            const outPath = args[0] ?? join(dirname(config.database), `snapshot-${Date.now()}.sqlite`)
+            const saved = store.snapshotTo(outPath)
+            return { kind: 'success', text: `Snapshot saved via VACUUM INTO to \`${saved?.path ?? outPath}\`.` }
+          }
+
+          if (verb === 'heal') {
+            const [targetId, ...corrParts] = args
+            const correction = corrParts.join(' ').trim()
+            if (!targetId || !correction) return { kind: 'error', text: '用法：/soul heal <nodeId> <correction>' }
+            const res = healNode(store, scope, targetId, correction, {
+              branch: git.branch,
+              gitSha: git.gitSha,
+              session: sid,
+            })
+            if (!res.ok) {
+              return {
+                kind: 'error',
+                text: res.blocked
+                  ? `Self-heal blocked by guardrail \`${res.reason}\` for \`${targetId}\`.`
+                  : `Self-heal failed for \`${targetId}\`: ${res.reason}.`,
+              }
+            }
+            invalidateFrozenL0(scope)
+            emitTelemetry(sid, scope)
+            return {
+              kind: 'success',
+              text: `Healed \`${targetId}\` -> correction \`${res.correctionId}\` (quarantined=${res.quarantinedIds.length}, stressed=${res.stressedIds.length}).`,
+            }
+          }
+
           if (verb === 'recall') {
             const parsed = parseRecallArgs(args)
             if (!parsed.query) return { kind: 'error', text: '用法：/soul recall <query> [--history] [--l2]' }
@@ -1898,6 +2097,7 @@ export function apply(ctx, input = {}) {
               recentEvents: scheduler ? [...scheduler.recentEvents] : [],
               llm: dreamLlmFor(),
               budget: evolve?.budget ?? null,
+              experimental: config.experimental,
               dryRun,
             })
             if (!dryRun && res.ok) {
@@ -1912,6 +2112,8 @@ export function apply(ctx, input = {}) {
               `- Self-healing retired: ${s1.gc.ids.length} (Q-demoted: ${s1.gc.qDemoted.length}, FadeMem: ${s1.gc.fadeRetired.length})`,
               `- Stale artifacts checked: ${s1.staleArtifacts.length}`,
               `- Recurring workflows mined (C6): ${s1.workflows.length}`,
+              `- GNG lobe summaries: ${s1.lobeSummaries?.length ?? 0}`,
+              ...(res.memRev?.id ? [`- Memory revision: \`${res.memRev.id}\``] : []),
               `- Struggle-to-Success episodes: ${s1.struggles.length}`,
               ...(s1.mirror ? [`- Mirror sync: ${s1.mirror.action} (\`${s1.mirror.filePath}\`)`] : []),
               `- Stage 2 side-LLM: ${res.stage2.ran ? 'ran' : `skipped (${res.stage2.reason})`}`,

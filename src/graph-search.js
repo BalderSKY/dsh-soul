@@ -1,5 +1,9 @@
 import { entities, isInstance, terms } from './util.js'
 import { compositeScore, directedPPR, fadeAvailability, routeQueryWeights } from './graph-memory.js'
+import { localHashEmbed } from './embedder.js'
+import { GngTopology } from './gng.js'
+import { shouldAbstainPpr } from './submodular.js'
+import { formatStressedPrefix } from './healer.js'
 
 export const RRF_K = 60
 const MAX_VEC_CACHE = 64
@@ -91,19 +95,38 @@ export function dotProduct(a, b) {
   return Number.isFinite(sum) ? sum : 0
 }
 
-function rankVectors(store, scope, queryVec, { includeInactive = false, limit = 24 } = {}) {
+function rankVectors(store, scope, queryVec, { includeInactive = false, limit = 24, lobeFilter = null } = {}) {
   const qv = toFloat32(queryVec)
   if (!qv || typeof store.listNodeVecs !== 'function') return []
   const rows = store.listNodeVecs(scope, { includeInactive })
   if (!rows.length) return []
   const scored = []
   for (const row of rows) {
+    if (lobeFilter && !lobeFilter.has(row.node_id)) continue
     if (row.dim !== qv.length) continue
     const sim = dotProduct(qv, row.vec)
     if (sim > 0) scored.push({ id: row.node_id, score: sim })
   }
   scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
   return scored.slice(0, limit)
+}
+
+const HAS_VEC_CACHE = new WeakMap()
+function scopeHasNodeVecs(store, scope) {
+  if (!store || typeof store.listNodeVecs !== 'function' || !store.db) return false
+  const epoch = typeof store.graphEpoch === 'number' ? store.graphEpoch : -1
+  let byScope = HAS_VEC_CACHE.get(store)
+  const cached = byScope?.get(scope)
+  if (epoch >= 0 && cached && cached.epoch === epoch) return cached.has
+  let has = false
+  try {
+    has = Boolean(store.db.prepare('SELECT 1 FROM node_vec nv JOIN node n ON n.id=nv.node_id WHERE n.scope=? LIMIT 1').get(scope))
+  } catch { has = false }
+  if (epoch >= 0) {
+    if (!byScope) { byScope = new Map(); HAS_VEC_CACHE.set(store, byScope) }
+    byScope.set(scope, { epoch, has })
+  }
+  return has
 }
 
 const POINTING_QUERY = /^(?:刚才那个|这个文件|那它|它们|它|这个|那个|上一个|该文件|这份|那份)/u
@@ -150,6 +173,8 @@ export function rankedRecall(
     pprSteps = 8,
     pprAlpha = 0.5,
     allowEmbed = false,
+    useLocalVec = false,
+    abstainOnEntropy = false,
     queryVec = null,
     embedder = null,
     rrfK = RRF_K,
@@ -170,7 +195,7 @@ export function rankedRecall(
 
   const { words, paths, anchors, qualifiers, pprEntities } = queryAnchors(qText)
 
-  // Resolve optional synchronous query vector ONLY when explicitly allowed.
+  // Resolve optional synchronous query vector when explicitly allowed or when opt-in localHashEmbed is requested.
   let vecQuery = null
   if (allowEmbed === true) {
     vecQuery = toFloat32(queryVec)
@@ -183,6 +208,11 @@ export function rankedRecall(
         vecQuery = null
       }
     }
+    if (!vecQuery && scopeHasNodeVecs(store, scope)) {
+      vecQuery = localHashEmbed(qText)
+    }
+  } else if (useLocalVec === true && scopeHasNodeVecs(store, scope)) {
+    vecQuery = toFloat32(queryVec) ?? localHashEmbed(qText)
   }
 
   if (!words.length && !pprEntities.length && !vecQuery) return empty
@@ -336,9 +366,35 @@ export function rankedRecall(
   const rankPpr = new Map()
   pprOrdered.forEach(([id], idx) => rankPpr.set(id, idx + 1))
 
-  // Channel 3: Optional float32 vector search (STRICTLY opt-in via allowEmbed: true).
+  // Channel 3: Optional float32 vector search (with GNG Top-2 lobe scoping on large graphs >= 300 nodes).
+  let lobeFilter = null
+  let lobeBoostIds = null
+  if (vecQuery && typeof store.getGngUnits === 'function') {
+    try {
+      const units = store.getGngUnits(scope, branch || '*')
+      if (units.length >= 2) {
+        const activeCount = store.db?.prepare("SELECT COUNT(*) n FROM node WHERE scope=? AND state='active'").get(scope)?.n ?? 0
+        if (activeCount >= 300) {
+          const gng = new GngTopology(store)
+          const topLobes = gng.topLobes(scope, branch || '*', vecQuery, 2)
+          if (topLobes.length) {
+            const lobeIdList = topLobes.map(l => l.id)
+            const slots = lobeIdList.map(() => '?').join(',')
+            const lobeRows = store.db.prepare(
+              `SELECT id FROM node WHERE scope=? AND state='active' AND lobe_id IN (${slots})`,
+            ).all(scope, ...lobeIdList)
+            if (lobeRows.length) {
+              lobeBoostIds = new Set(lobeRows.map(r => r.id))
+              lobeFilter = lobeBoostIds
+            }
+          }
+        }
+      }
+    } catch { /* non-fatal GNG scoping */ }
+  }
+
   const vecOrdered = vecQuery
-    ? rankVectors(store, scope, vecQuery, { includeInactive: includeSuperseded || includeRetired, limit: fetchLimit })
+    ? rankVectors(store, scope, vecQuery, { includeInactive: includeSuperseded || includeRetired, limit: fetchLimit, lobeFilter })
     : []
   const rankVec = new Map()
   const vecScoreById = new Map()
@@ -346,6 +402,14 @@ export function rankedRecall(
     rankVec.set(id, idx + 1)
     vecScoreById.set(id, score)
   })
+
+  // Optional guarded PPR entropy abstention check (opt-in so 60/60 recall stays intact).
+  let abstained = false
+  if (abstainOnEntropy && !rankLex.size && !rankVec.size && pprOrdered.length) {
+    const check = shouldAbstainPpr(pprOrdered.map(([, score]) => score))
+    if (check.abstain) abstained = true
+  }
+  if (abstained) return { ...empty, abstained: true }
 
   // Candidate union across all active channels.
   const candidateIds = new Set([...rankLex.keys(), ...rankPpr.keys(), ...rankVec.keys()])
@@ -419,6 +483,9 @@ export function rankedRecall(
       scores: breakdown,
       kind: node.kind,
       claim: node.claim,
+      status: node.status ?? 'healthy',
+      stress_reason: node.stress_reason ?? null,
+      ...(node.status === 'stressed' ? { badge: formatStressedPrefix(node).trim() } : {}),
       session: node.session ?? null,
       seq: node.seq ?? null,
       anchor: node.anchor ?? null,

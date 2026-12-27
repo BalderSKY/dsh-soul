@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { bounded, fail, textBlocks } from './util.js'
 import { Recorder } from './observe.js'
 
-// DSH >=0.2.1 / 0.3.0 public seam: local spawn activations, caller-owned result and disposal.
+// DSH >=0.2.1 / 0.3.0 / 0.4.0 public seam: local spawn activations, caller-owned result and disposal.
 // Register the exact child identity BEFORE startup: its first request may precede publication.
 export function createHostRunner(ctx, { backend = 'spawn', requestTimeoutMs = 60000, components } = {}) {
   const get = name => typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]

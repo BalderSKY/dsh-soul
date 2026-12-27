@@ -14,7 +14,7 @@ const pluginModule = await import(process.env.DSH_SOUL_TEST_ENTRY ?? new URL('..
 import { projectScope } from '../src/util.js'
 
 const manifest = process.env.DSH_TEST_PACKAGE
-test('real DSH: spawn integration on >=0.2.1 / 0.3.0, explicit refusal on 0.2.0', { skip: !manifest, timeout: 90000 }, async () => {
+test('real DSH: spawn integration on >=0.2.1 / 0.3.0 / 0.4.0, explicit refusal on 0.2.0', { skip: !manifest, timeout: 90000 }, async () => {
   const host = await loadDshHost(manifest)
   const { load, version: hostVersion } = host
   if (process.env.DSH_TEST_VERSION) assert.equal(hostVersion, process.env.DSH_TEST_VERSION)
@@ -43,7 +43,10 @@ test('real DSH: spawn integration on >=0.2.1 / 0.3.0, explicit refusal on 0.2.0'
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(evaluatePluginCompatibility(pkg, {}, '0.2.1-rc.2'), undefined)
   assert.equal(evaluatePluginCompatibility(pkg, {}, '0.3.0-rc.2'), undefined)
+  assert.equal(evaluatePluginCompatibility(pkg, { '@deepseek-ai/dsh-compaction-basic': '0.4.0-rc.1' }, '0.4.0-rc.1'), undefined)
+  assert.equal(evaluatePluginCompatibility(pkg, { '@deepseek-ai/dsh-compaction-basic': hostVersion }, hostVersion), undefined)
   assert.notEqual(evaluatePluginCompatibility(pkg, {}, '0.2.0-rc.2'), undefined)
+  assert.notEqual(evaluatePluginCompatibility(pkg, {}, '0.5.0-rc.1'), undefined)
   const dir = mkdtempSync(join(tmpdir(), 'evolve-real-host-'))
   const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true })
   git('init', '-q'); writeFileSync(join(dir, 'README.md'), 'host integration fixture\n')

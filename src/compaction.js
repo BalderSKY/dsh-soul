@@ -5,6 +5,7 @@ import { buildDirectory } from './directory.js'
 import { memoryProfile } from './consolidation.js'
 import { compact, extract, normalize } from './skeleton.js'
 import { Store } from './store.js'
+import { renderWorkingFrame } from './working-frame.js'
 
 /**
  * Path-keyed cache of read-only stores for standalone compaction fallback.
@@ -334,14 +335,38 @@ export const MIN_COMPACTABLE_SPAN_BYTES = 1200
  * framing is paid by the caller, not by this card, so a span smaller than the framing can
  * never shrink — failing loudly there is better than committing a checkpoint that grew.
  */
-export function skeletonSummarize(input, { mode = 'directory', budget = budgetFor(input), boost = null, seqs = null, memory = null } = {}) {
+/**
+ * Load and render the session's persisted `working_frame` (`[working-state]`, <=250 tokens)
+ * so dead ends and hypotheses survive compaction 100%.
+ */
+export function compactionWorkingState(agent, options = {}) {
+  const store = graphStore(options)
+  const cwd = agent?.session?.header?.cwd
+  const sessionId = agent?.session?.id
+  if (!store || !cwd || !sessionId || typeof store.getWorkingFrame !== 'function') return ''
+  try {
+    const scope = projectScope({ id: sessionId, header: { cwd } })
+    const frame = store.getWorkingFrame(scope, String(sessionId))
+    if (!frame) return ''
+    return renderWorkingFrame(frame, { maxTokens: options.maxFrameTokens ?? 250 })
+  } catch {
+    return ''
+  }
+}
+
+export function skeletonSummarize(input, { mode = 'directory', budget = budgetFor(input), boost = null, seqs = null, memory = null, workingState = '' } = {}) {
   const span = spanBytes(input)
   if (span < MIN_COMPACTABLE_SPAN_BYTES) {
     throw new Error(`跨度仅 ${span} bytes，小于可压缩下限 ${MIN_COMPACTABLE_SPAN_BYTES}（checkpoint 固定开销所致）`)
   }
   const ceiling = Math.floor(span * 0.45)
   const events = fromConversation(input?.messages ?? [], seqs)
+  const resolvedFrame = typeof workingState === 'function' ? workingState() : String(workingState ?? '')
+  const frameText = resolvedFrame.trim()
+  const frameBytes = frameText ? Buffer.byteLength(frameText) + 1 : 0
+  const includeFrame = Boolean(frameText) && frameBytes < ceiling * 0.8
   const limit = Math.min(budget, ceiling)
+  const bodyLimit = includeFrame ? Math.max(200, limit - frameBytes) : limit
   // A directory is the default: it never claims to know what the future needs, and every line
   // resolves to bytes that already exist. The skeleton remains the fallback for spans too short
   // to segment into turns.
@@ -352,14 +377,19 @@ export function skeletonSummarize(input, { mode = 'directory', budget = budgetFo
     const pinned = extract(blocks, { scope: 'compaction' }).nodes.filter(node => node.pin).slice(0, 3)
     const pinnedText = pinned.map(node => `- 约束: ${bounded(node.claim, 72)}`).join('\n')
     const pinnedBytes = Buffer.byteLength(pinnedText)
-    const directory = buildDirectory(blocks, { budget: Math.max(200, limit - pinnedBytes - 1), addressable: Array.isArray(seqs) })
+    const directory = buildDirectory(blocks, { budget: Math.max(200, bodyLimit - pinnedBytes - 1), addressable: Array.isArray(seqs) })
     if (directory.entries.length >= 2) text = [pinnedText, directory.text].filter(Boolean).join('\n')
   }
   if (!text) {
     // Evaluate graphBoost() and memoryProfile() lazily ONLY when directory mode falls back to compact().
     const resolvedBoost = typeof boost === 'function' ? boost() : boost
     const resolvedMemory = typeof memory === 'function' ? memory() : memory
-    text = compact({ events, budget: limit, scope: 'compaction', boost: resolvedBoost, memory: resolvedMemory }).text.trim()
+    text = compact({ events, budget: bodyLimit, scope: 'compaction', boost: resolvedBoost, memory: resolvedMemory }).text.trim()
+  }
+  if (includeFrame) {
+    const combined = [frameText, text].filter(Boolean).join('\n')
+    if (Buffer.byteLength(combined) <= ceiling) text = combined
+    else if (!text) text = frameText
   }
   if (!text) throw new Error('跨度没有可提炼的结构，放弃压缩而不是提交一个空 checkpoint')
   if (Buffer.byteLength(text) > ceiling) {
@@ -409,6 +439,7 @@ export function createSkeletonEngine(Base) {
         budget: budgetFor(input),
         boost: () => graphBoost(agent, { store: bridgeStore }),
         memory: () => compactionMemoryProfile(agent, { store: bridgeStore }),
+        workingState: () => compactionWorkingState(agent, { store: bridgeStore }),
         seqs: alignSeqs(input.messages, agent?.session),
       })
       // Re-check after building: a cancellation between selection and return must not produce

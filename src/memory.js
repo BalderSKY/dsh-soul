@@ -1,12 +1,17 @@
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync, statSync, existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
-import { relative, resolve, sep } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { bounded, estTokens, oneLine, hash, similarity, terms as termSet, entities as entitySet, isInstance, NODE_TERMS } from './util.js'
 import { rankedRecall } from './graph-search.js'
 import { cueCandidates } from './recall-cues.js'
 import { extract, normalize, project } from './skeleton.js'
 import { memoryView, propagate, render, fadeAvailability, updateQ, routeQueryWeights, patchCoactivation } from './graph-memory.js'
 import { promoteUncovered } from './consolidation.js'
+import { isGuardedConflict, propagateSelfHealWave, broadcastStressedWave, formatStressedPrefix } from './healer.js'
+import { parseSymbolAnchor, symbolHashFor, verifySymbolStaleness } from './symbol-hash.js'
+import { localHashEmbed } from './embedder.js'
+import { GngTopology } from './gng.js'
+import { packSubmodularL0 } from './submodular.js'
 
 /**
  * Session-side memory: buffer raw surface events, then compile them into nodes at turn end.
@@ -72,6 +77,41 @@ export function buildNodeContextText(node) {
 }
 
 /**
+ * Predictive Coding Admission Gate (0-LLM, <1ms):
+ * Checks if a candidate claim is already covered by an active high-confidence node
+ * in the same scope/kind (exact claim or entity+term Jaccard >= 0.85).
+ * Explicit `constraint`/`correction` pins, `artifact` nodes, and superseding claims always pass.
+ */
+function findCoveredNode(candidate, existingByKind, now) {
+  if (!candidate) return null
+  if (candidate.pin || candidate.kind === 'constraint' || candidate.source === 'correction' || candidate.kind === 'artifact') {
+    return null
+  }
+  const claim = oneLine(String(candidate.claim ?? '')).trim()
+  if (!claim || REPLACES.test(claim) || extractKvSlot(claim)) return null
+  const pool = existingByKind.get(candidate.kind)
+  if (!pool?.length) return null
+
+  const normClaim = claim.toLowerCase()
+  const candBranch = candidate.branch || '*'
+  const candTokens = [...new Set([...termSet(claim, NODE_TERMS), ...entitySet(claim)])]
+  const candInstances = nonClassInstances(claim)
+
+  for (const row of pool) {
+    const rowBranch = row.branch || '*'
+    if (rowBranch !== '*' && candBranch !== '*' && rowBranch !== candBranch) continue
+    if (row.normClaim === normClaim) return row
+    if (candTokens.length < 2 || row.tokens.length < 2) continue
+    if (candInstances.length && row.instances.length) {
+      const rSet = new Set(row.instances)
+      if (!candInstances.some(e => rSet.has(e))) continue
+    }
+    if (similarity(candTokens, row.tokens) >= 0.85) return row
+  }
+  return null
+}
+
+/**
  * Compile one turn's events into the graph. Free: no model call, no prompt bytes.
  * `hashOf(path)` lets artifact nodes remember the content they were written with, which is
  * what later makes "this evidence is stale" decidable instead of a guess.
@@ -80,7 +120,17 @@ export function capture(
   store,
   scope,
   events,
-  { hashOf = null, session = null, turn = currentTurn(store, scope), temporal = true, branch = '*', gitSha = null, pathsGlob = null } = {},
+  {
+    hashOf = null,
+    session = null,
+    turn = currentTurn(store, scope),
+    temporal = true,
+    branch = '*',
+    gitSha = null,
+    pathsGlob = null,
+    admissionGate = true,
+    embedTopology = false,
+  } = {},
 ) {
   const blocks = normalize(events)
   if (!blocks.length) return { nodes: 0, edges: 0, superseded: 0 }
@@ -120,21 +170,115 @@ export function capture(
     unique.set(node.id, node)
   }
 
-  const nodes = [...unique.values()]
-  const edges = extracted.edges.filter(e => !skippedIds.has(e.src) && !skippedIds.has(e.dst))
+  let nodes = [...unique.values()]
+  let edges = extracted.edges.filter(e => !skippedIds.has(e.src) && !skippedIds.has(e.dst))
   if (!nodes.length) {
     const emptyRes = { nodes: 0, edges: 0, superseded: 0 }
     Object.defineProperty(emptyRes, 'ids', { value: [], enumerable: false })
     Object.defineProperty(emptyRes, 'tombstoned', { value: skippedIds.size, enumerable: false })
+    Object.defineProperty(emptyRes, 'folded', { value: 0, enumerable: false })
     return emptyRes
+  }
+
+  // Predictive Coding Admission Gate: fold redundant non-constraint claims into support++.
+  const foldedIds = new Map() // droppedNodeId -> existingNodeId
+  if (admissionGate !== false) {
+    const nowMs = typeof store.now === 'function' ? store.now() : Date.now()
+    const candidateKinds = [...new Set(nodes
+      .filter(n => !n.pin && n.kind !== 'constraint' && n.source !== 'correction' && n.kind !== 'artifact')
+      .map(n => n.kind))]
+    if (candidateKinds.length) {
+      const slots = candidateKinds.map(() => '?').join(',')
+      const existingRows = store.db.prepare(
+        `SELECT id, kind, claim, branch, q_value FROM node
+         WHERE scope=? AND state='active' AND valid_to IS NULL
+           AND q_value >= 0.5 AND kind IN (${slots})`,
+      ).all(scope, ...candidateKinds)
+      if (existingRows.length) {
+        const existingByKind = new Map()
+        for (const r of existingRows) {
+          const normClaim = oneLine(String(r.claim ?? '')).trim().toLowerCase()
+          const entry = {
+            id: r.id,
+            branch: r.branch || '*',
+            normClaim,
+            tokens: [...new Set([...termSet(normClaim, NODE_TERMS), ...entitySet(normClaim)])],
+            instances: nonClassInstances(r.claim),
+          }
+          let list = existingByKind.get(r.kind)
+          if (!list) existingByKind.set(r.kind, list = [])
+          list.push(entry)
+        }
+        const bumpStmt = store.db.prepare('UPDATE node SET support=support+1, hits=hits+1, seen=? WHERE id=? AND scope=?')
+        const kept = []
+        for (const node of nodes) {
+          const covered = findCoveredNode(node, existingByKind, nowMs)
+          if (covered && covered.id !== node.id) {
+            bumpStmt.run(nowMs, covered.id, scope)
+            foldedIds.set(node.id, covered.id)
+          } else {
+            kept.push(node)
+          }
+        }
+        if (foldedIds.size) {
+          nodes = kept
+          edges = edges
+            .map(e => ({
+              ...e,
+              src: foldedIds.get(e.src) ?? e.src,
+              dst: foldedIds.get(e.dst) ?? e.dst,
+            }))
+            .filter(e => e.src !== e.dst)
+          if (typeof store.bumpGraphEpoch === 'function') store.bumpGraphEpoch()
+        }
+      }
+    }
+  }
+
+  if (!nodes.length) {
+    const foldedRes = { nodes: 0, edges: 0, superseded: 0 }
+    Object.defineProperty(foldedRes, 'ids', { value: [...new Set(foldedIds.values())], enumerable: false })
+    Object.defineProperty(foldedRes, 'tombstoned', { value: skippedIds.size, enumerable: false })
+    Object.defineProperty(foldedRes, 'folded', { value: foldedIds.size, enumerable: false })
+    return foldedRes
   }
 
   noveltySalience(store, scope, nodes)
   // Close the validity interval of whatever these claims replace *before* writing, so the old
   // row is already out of the card by the time the new one is projected in the same turn.
-  edges.push(...supersedeConflicts(store, scope, nodes))
+  const supEdges = supersedeConflicts(store, scope, nodes)
+  const supersededRootIds = supEdges.filter(e => e.rel === 'supersedes').map(e => e.dst)
+  edges.push(...supEdges)
   edges.push(...supersedeArtifacts(store, scope, nodes))
   store.recordNodes(scope, { nodes, edges })
+
+  // Broadcast 2-hop stressed warning wave after new nodes/edges are committed.
+  if (supersededRootIds.length && typeof store.setNodeStatus === 'function') {
+    broadcastStressedWave(store, scope, supersededRootIds, '上游认知已被推翻', {
+      maxHops: 2,
+      now: typeof store.now === 'function' ? store.now() : Date.now(),
+    })
+  }
+
+  // Optional 128d localHashEmbed -> node_vec & GNG lobe assignment (v3.5 non-legacy capture).
+  if (embedTopology && (typeof store.upsertNodeVec === 'function' || typeof store.putNodeVec === 'function')) {
+    const putVec = typeof store.upsertNodeVec === 'function'
+      ? store.upsertNodeVec.bind(store)
+      : store.putNodeVec.bind(store)
+    const gng = typeof store.getGngUnits === 'function' ? new GngTopology(store) : null
+    for (const node of nodes) {
+      try {
+        const vec = localHashEmbed(node.claim)
+        putVec(node.id, vec)
+        if (gng && typeof store.setNodeLobe === 'function') {
+          const hints = [...entitySet(node.claim), ...termSet(node.claim, 4)].slice(0, 3)
+          const obs = gng.observe(scope, node.branch || currentBranch, vec, hints)
+          if (obs?.lobeId) store.setNodeLobe(node.id, obs.lobeId)
+        }
+      } catch { /* non-fatal topology enrichment */ }
+    }
+  }
+
   const related = linkSemantically(store, scope, nodes)
   // The plugin passes `temporal: false` and wires the turn itself, once the outcome is known.
   if (temporal) linkTemporal(store, scope, nodes.map(node => node.id), turn)
@@ -142,6 +286,7 @@ export function capture(
   // Not part of the reported shape: the ids are for the caller that wires the turn.
   Object.defineProperty(result, 'ids', { value: nodes.map(node => node.id), enumerable: false })
   Object.defineProperty(result, 'tombstoned', { value: skippedIds.size, enumerable: false })
+  Object.defineProperty(result, 'folded', { value: foldedIds.size, enumerable: false })
   return result
 }
 
@@ -294,7 +439,7 @@ function canSupersedeKind(newer, older) {
   return false
 }
 
-export function supersedeConflicts(store, scope, nodes, { now = Date.now() } = {}) {
+export function supersedeConflicts(store, scope, nodes, { now = Date.now(), sameTurnKey = null, guardrails = true } = {}) {
   const candidates = nodes.filter(node => !node.pin || node.kind === 'constraint' || node.source === 'correction')
   if (!candidates.length) return []
   const existing = store.activeNodes(scope)
@@ -329,6 +474,12 @@ export function supersedeConflicts(store, scope, nodes, { now = Date.now() } = {
       }
       if (!matched) continue
 
+      // 3+1 Self-Heal Guardrails: authority, scoped exception, same-polarity agreement, same-turn.
+      // Only enforce turn-based same_turn blocking when the caller explicitly passes `sameTurnKey`
+      // (consecutive `capture()` calls without a bumped turn counter both default to turn=0).
+      const candidateForGuard = sameTurnKey ? other : { ...other, turn: null }
+      if (guardrails && isGuardedConflict(node, candidateForGuard, { sameTurnKey }).blocked) continue
+
       closed.set(other.id, node.id)
       edges.push({ src: node.id, dst: other.id, rel: 'supersedes', w: 1 })
     }
@@ -339,6 +490,62 @@ export function supersedeConflicts(store, scope, nodes, { now = Date.now() } = {
     store.log({ scope, action: 'memory_supersede', actor: 'capture', detail: { node: old, by } })
   }
   return edges
+}
+
+/**
+ * Explicit self-heal operation (`/soul heal <nodeId> <correction>`):
+ * Records a pinned correction node and runs the 2-hop Self-Heal Wave against `nodeId`
+ * respecting `authority_guardrail`, `scoped_exception`, `same_polarity_agreement`, and `same_turn`.
+ */
+export function healNode(
+  store,
+  scope,
+  nodeId,
+  correction,
+  { now = typeof store?.now === 'function' ? store.now() : Date.now(), maxHops = 2, branch = null, gitSha = null, session = null } = {},
+) {
+  const target = store.nodeRow(nodeId)
+  if (!target || target.scope !== scope) {
+    return { ok: false, reason: 'node_not_found', nodeId, quarantinedIds: [], stressedIds: [], edges: [] }
+  }
+  const statement = bounded(oneLine(String(correction ?? '').trim()), 240)
+  if (!statement) {
+    return { ok: false, reason: 'empty_correction', nodeId, quarantinedIds: [], stressedIds: [], edges: [] }
+  }
+  const correctionId = `heal-${hash([scope, nodeId, statement].join('\u0000')).slice(0, 12)}`
+  const correctionNode = {
+    id: correctionId,
+    kind: target.kind === 'constraint' ? 'constraint' : 'decision',
+    claim: statement,
+    pin: 1,
+    source: 'correction',
+    branch: branch || target.branch || '*',
+    git_sha: gitSha ?? target.git_sha ?? null,
+    session: session ?? null,
+    turn: currentTurn(store, scope),
+    q_value: 1.0,
+  }
+  correctionNode.context_text = buildNodeContextText(correctionNode)
+  const guard = isGuardedConflict(correctionNode, target)
+  if (guard.blocked && guard.reason !== 'same_turn') {
+    return { ok: false, blocked: true, reason: guard.reason, nodeId, correctionId: null, quarantinedIds: [], stressedIds: [], edges: [] }
+  }
+  store.recordNodes(scope, { nodes: [correctionNode] })
+  const wave = propagateSelfHealWave(store, scope, correctionNode, [target], { now, maxHops })
+  store.log?.({
+    scope,
+    action: 'soul_heal',
+    actor: 'user',
+    detail: { node: nodeId, by: correctionId, quarantined: wave.quarantinedIds.length, stressed: wave.stressedIds.length },
+  })
+  return {
+    ok: true,
+    nodeId,
+    correctionId,
+    quarantinedIds: wave.quarantinedIds,
+    stressedIds: wave.stressedIds,
+    edges: wave.edges,
+  }
 }
 
 /** A file written again in a later turn replaces the earlier artifact: same path, newer content. */
@@ -359,14 +566,30 @@ function supersedeArtifacts(store, scope, nodes, { now = Date.now() } = {}) {
 
 /**
  * Check recorded fingerprints against the files as they are now.
+ * Supports symbol-level anchors (`file:path#symbol` with `symbol_hash`) so unrelated-line
+ * edits stay fresh while changes to the anchored symbol trigger staleness.
  */
-export function verifyArtifacts(store, scope, hashOf, { limit = 40 } = {}) {
-  if (typeof hashOf !== 'function') return []
-  const rows = store.db.prepare(`SELECT id, anchor, hash FROM node WHERE scope=? AND kind='artifact' AND state='active'
-    AND valid_to IS NULL AND hash IS NOT NULL AND anchor LIKE 'file:%' ORDER BY seen DESC LIMIT ?`).all(scope, limit)
+export function verifyArtifacts(store, scope, hashOf, { limit = 40, readSource = null } = {}) {
+  if (typeof hashOf !== 'function' && typeof readSource !== 'function') return []
+  const hasSymHash = store.db.prepare('PRAGMA table_info(node)').all().some(c => c.name === 'symbol_hash')
+  const cols = hasSymHash ? 'id, anchor, hash, symbol_hash' : 'id, anchor, hash'
+  const where = hasSymHash ? '(hash IS NOT NULL OR symbol_hash IS NOT NULL)' : 'hash IS NOT NULL'
+  const rows = store.db.prepare(`SELECT ${cols} FROM node WHERE scope=? AND kind='artifact' AND state='active'
+    AND valid_to IS NULL AND ${where} AND anchor LIKE 'file:%' ORDER BY seen DESC LIMIT ?`).all(scope, limit)
   const stale = []
   for (const row of rows) {
-    const current = hashOf(row.anchor.slice(5))
+    const parsed = parseSymbolAnchor(row.anchor)
+    if (hasSymHash && row.symbol_hash && parsed.symbolName && typeof readSource === 'function') {
+      const currentSource = readSource(parsed.filePath)
+      if (currentSource === null || currentSource === undefined) continue
+      const check = verifySymbolStaleness(row.anchor, row.symbol_hash, currentSource)
+      if (!check.stale) continue
+      store.markStale(row.id, check.reason || 'symbol_changed')
+      stale.push(row.id)
+      continue
+    }
+    if (typeof hashOf !== 'function' || !row.hash) continue
+    const current = hashOf(parsed.filePath || row.anchor.slice(5))
     if (current === null || current === row.hash) continue
     store.markStale(row.id, 'content_changed')
     stale.push(row.id)
@@ -418,9 +641,16 @@ export async function verifyTouchedFiles(store, scope, paths, root, { now = type
         const buf = await readFile(full)
         digest = hash(buf)
         contentChangedFromCache = !cached || cached.hash !== digest
-        statCache.set(full, { mtimeMs: info.mtimeMs, size: info.size, hash: digest })
+        statCache.set(full, { mtimeMs: info.mtimeMs, size: info.size, hash: digest, text: buf.toString('utf8') })
       }
-      fileStates.set(normRel, { deleted: false, mtimeMs: info.mtimeMs, size: info.size, hash: digest, contentChangedFromCache })
+      fileStates.set(normRel, {
+        deleted: false,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        hash: digest,
+        text: statCache.get(full)?.text ?? null,
+        contentChangedFromCache,
+      })
     } catch (err) {
       if (err && err.code === 'ENOENT') {
         statCache.delete(full)
@@ -432,12 +662,16 @@ export async function verifyTouchedFiles(store, scope, paths, root, { now = type
 
   if (!fileStates.size) return result
 
-  // Find candidate active nodes referencing any touched path via anchor OR mention (zero N+1).
+  // Find candidate active nodes referencing any touched path via anchor (incl. `#symbol`) OR mention (zero N+1).
   const candidateIds = new Set()
   const anchors = [...fileStates.keys()].map(p => `file:${p}`)
   const anchorSlots = anchors.map(() => '?').join(',')
   for (const row of store.db.prepare(`SELECT id FROM node WHERE scope=? AND state='active' AND valid_to IS NULL AND anchor IN (${anchorSlots})`).all(scope, ...anchors)) {
     candidateIds.add(row.id)
+  }
+  const symStmt = store.db.prepare("SELECT id FROM node WHERE scope=? AND state='active' AND valid_to IS NULL AND anchor LIKE ?")
+  for (const p of fileStates.keys()) {
+    for (const row of symStmt.all(scope, `file:${p}#%`)) candidateIds.add(row.id)
   }
   const pathEntities = [...fileStates.keys()].map(p => p.toLowerCase())
   const entSlots = pathEntities.map(() => '?').join(',')
@@ -454,8 +688,9 @@ export async function verifyTouchedFiles(store, scope, paths, root, { now = type
   for (const node of nodes) {
     // Identify matching touched file state for this node.
     let matchedState = null
+    const parsedAnchor = node.anchor ? parseSymbolAnchor(node.anchor) : { filePath: '', symbolName: '' }
     if (node.anchor && String(node.anchor).startsWith('file:')) {
-      const p = String(node.anchor).slice(5).replaceAll('\\', '/').toLowerCase()
+      const p = parsedAnchor.filePath.replaceAll('\\', '/').toLowerCase()
       matchedState = relByLower.get(p) ?? null
     }
     if (!matchedState) {
@@ -466,7 +701,15 @@ export async function verifyTouchedFiles(store, scope, paths, root, { now = type
     }
     if (!matchedState) continue
 
+    // Symbol-level staleness check: if the node tracks a symbol_hash and the file still exists,
+    // verify only that symbol block so unrelated edits never trigger false staleness.
+    if (node.symbol_hash && parsedAnchor.symbolName && !matchedState.deleted && typeof matchedState.text === 'string') {
+      const symCheck = verifySymbolStaleness(node.anchor, node.symbol_hash, matchedState.text)
+      if (!symCheck.stale) continue
+    }
+
     const isChanged = matchedState.deleted
+      || (node.symbol_hash && parsedAnchor.symbolName && matchedState.deleted)
       || (node.hash && matchedState.hash && node.hash !== matchedState.hash)
       || (!node.hash && matchedState.contentChangedFromCache !== false)
 
@@ -684,7 +927,9 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
   const {
     recalled = [],
     used = [],
+    cited = null,
     entities = [],
+    citationText = '',
     testTransition = null,
     verifyPassed = false,
     complete = true,
@@ -696,12 +941,49 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
     alpha = undefined,
   } = telemetry ?? {}
 
-  const allIds = [...new Set([...recalled, ...used, ...contradictedIds, ...pinnedIds].filter(Boolean))]
-  if (!allIds.length) return { updates: [] }
+  const allIds = [...new Set([...recalled, ...used, ...(Array.isArray(cited) ? cited : []), ...contradictedIds, ...pinnedIds].filter(Boolean))]
+  if (!allIds.length) return { updates: [], citations: { citedIds: [], decayedIds: [] } }
 
   const byId = new Map(store.nodesByIds(allIds).filter(n => n.scope === scope).map(n => [n.id, n]))
   const updates = []
   const touched = new Set()
+
+  // Citation-Aware MemRL: detect which recalled/shown nodes were actually cited
+  // in tool inputs or assistant reply via specific entities or rare content terms.
+  const CITATION_STOP = new Set([
+    'src', 'lib', 'app', 'pkg', 'bin', 'test', 'tests', 'dist', 'build', 'docs',
+    'js', 'ts', 'mjs', 'cjs', 'jsx', 'tsx', 'py', 'go', 'rs', 'md', 'json', 'yaml', 'yml', 'sql',
+    'index', 'main', 'util', 'utils', 'file', 'code', 'node', 'data', 'config', 'type', 'types',
+    'with', 'from', 'that', 'this', 'have', 'into', 'used', 'using', 'update', 'updated',
+  ])
+  const isRareCitationTerm = t => t.length >= 3 && !CITATION_STOP.has(t.toLowerCase())
+  const turnEntitySet = new Set((entities ?? []).map(e => String(e).toLowerCase()).filter(Boolean))
+  const citationTermSet = citationText
+    ? new Set(termSet(citationText, NODE_TERMS).filter(isRareCitationTerm))
+    : new Set()
+  const explicitCitedSet = new Set(Array.isArray(cited) ? cited : [])
+  const usedSet = new Set(used)
+  const citedIds = []
+  const recalledSet = new Set(recalled.filter(Boolean))
+
+  if (recalledSet.size) {
+    for (const id of recalledSet) {
+      const node = byId.get(id)
+      if (!node || node.state !== 'active' || node.valid_to != null) continue
+      let isCited = explicitCitedSet.has(id) || usedSet.has(id)
+      if (!isCited && turnEntitySet.size) {
+        const nodeEnts = entitySet(node.claim).map(e => e.toLowerCase())
+        if (nodeEnts.some(e => turnEntitySet.has(e))) isCited = true
+      }
+      if (!isCited && citationTermSet.size) {
+        const nodeTerms = contentTerms(node.claim).filter(isRareCitationTerm)
+        const hits = nodeTerms.filter(t => citationTermSet.has(t)).length
+        if (hits >= 2 || (nodeTerms.length === 1 && hits === 1 && nodeTerms[0].length >= 4)) isCited = true
+      }
+      if (isCited) citedIds.push(id)
+    }
+  }
+  const citedSet = new Set(citedIds)
 
   const applyReward = (node, reward, reason, { pin = undefined } = {}) => {
     if (!node || touched.has(node.id)) return
@@ -720,6 +1002,34 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
     updates.push({ id: node.id, kind: node.kind, reward, oldQ, newQ, reason })
   }
 
+  // Track shown vs cited counts in meta and apply gentle implicit irrelevance decay
+  // when shown >= 5 && cited === 0 (never deleting fact/constraint nodes!).
+  const decayedIds = []
+  if (recalledSet.size && typeof store.readMeta === 'function' && typeof store.writeMeta === 'function') {
+    const metaKey = `citations:${scope}`
+    let stats = {}
+    try { stats = JSON.parse(store.readMeta(metaKey) ?? '{}') } catch { stats = {} }
+    if (!stats || typeof stats !== 'object' || Array.isArray(stats)) stats = {}
+    for (const id of recalledSet) {
+      const node = byId.get(id)
+      if (!node || node.state !== 'active' || node.valid_to != null) continue
+      const cur = stats[id] ?? { shown: 0, cited: 0 }
+      cur.shown = (Number(cur.shown) || 0) + 1
+      if (citedSet.has(id)) cur.cited = (Number(cur.cited) || 0) + 1
+      stats[id] = cur
+      if (cur.shown >= 5 && cur.cited === 0 && !node.pin && node.kind !== 'constraint') {
+        const oldQ = Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5
+        const decayedQ = Math.max(0.15, Math.round(oldQ * 0.94 * 10000) / 10000)
+        if (decayedQ < oldQ) {
+          store.updateNodeUtility(node.id, { q_value: decayedQ })
+          decayedIds.push(id)
+          updates.push({ id, kind: node.kind, reward: -0.1, oldQ, newQ: decayedQ, reason: 'implicit_irrelevance_decay' })
+        }
+      }
+    }
+    try { store.writeMeta(metaKey, JSON.stringify(stats)) } catch { /* ignore meta write errors */ }
+  }
+
   // 1) Explicit user pin/confirm (+1.0 + pin=1)
   for (const id of pinnedIds) {
     const node = byId.get(id)
@@ -735,25 +1045,28 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
     }
   }
 
-  // 3) Test fail->pass OR verify pass (+1.0) -> active turn `used` + `recalled` nodes
+  // 3) Test fail->pass OR verify pass (+1.0) -> strongly reward cited/used nodes;
+  // only fall back to uncited recalled nodes when nothing in the turn was cited or used.
   const recovered = testTransition === 'fail_to_pass' || verifyPassed === true
   if (recovered) {
-    for (const id of [...new Set([...used, ...recalled])]) {
+    const activeSet = [...new Set([...citedIds, ...used])]
+    const prioritized = activeSet.length ? activeSet : [...new Set([...recalled])]
+    for (const id of prioritized) {
       const node = byId.get(id)
       if (!node || node.state !== 'active' || node.valid_to != null) continue
-      applyReward(node, 1.0, 'verify_pass')
+      const isCitedOrUsed = citedSet.has(id) || usedSet.has(id)
+      applyReward(node, isCitedOrUsed ? 1.0 : 0.75, citedSet.has(id) ? 'cited_verify_pass' : 'verify_pass')
     }
   } else if (complete && toolErrors === 0 && corrections === 0) {
-    // 4) Clean turn (+0.35) -> entity-matched `used` nodes
-    const turnEntities = new Set((entities ?? []).map(e => String(e).toLowerCase()).filter(Boolean))
-    for (const id of [...new Set(used)]) {
+    // 4) Clean turn (+0.35) -> entity-matched `used` or `cited` nodes
+    for (const id of [...new Set([...citedIds, ...used])]) {
       const node = byId.get(id)
       if (!node || node.state !== 'active' || node.valid_to != null) continue
-      if (turnEntities.size) {
+      if (turnEntitySet.size && !citedSet.has(id)) {
         const nodeEntities = entitySet(node.claim).map(e => e.toLowerCase())
-        if (!nodeEntities.some(e => turnEntities.has(e))) continue
+        if (!nodeEntities.some(e => turnEntitySet.has(e))) continue
       }
-      applyReward(node, 0.35, 'clean_turn')
+      applyReward(node, citedSet.has(id) ? 0.5 : 0.35, citedSet.has(id) ? 'cited_clean_turn' : 'clean_turn')
     }
   } else if (toolErrors >= 2) {
     // 5) Tool retry loop (-0.65) -> STRICTLY procedural / strategy / compiled-rule nodes!
@@ -767,7 +1080,7 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
     }
   }
 
-  return { updates }
+  return { updates, citations: { citedIds, decayedIds } }
 }
 
 /**
@@ -861,10 +1174,22 @@ function duplicatesAxiom(claim, axiomList) {
  * - Budget split: top pinned invariants (<=300 tok) + compact L0 topic/glob index (<=200 tok)
  *   + previous-session handoff (<=50 tok), skipping any duplicate already present in `axioms` (`AGENTS.md`).
  */
+function axiomsToText(axioms) {
+  if (!axioms) return ''
+  if (typeof axioms === 'string') return axioms
+  if (Array.isArray(axioms)) {
+    return axioms.map(item => (typeof item === 'string' ? item : (item?.text ?? item?.claim ?? ''))).filter(Boolean).join('\n')
+  }
+  if (Array.isArray(axioms?.axioms)) {
+    return axioms.axioms.map(item => (typeof item === 'string' ? item : (item?.text ?? item?.claim ?? ''))).filter(Boolean).join('\n')
+  }
+  return ''
+}
+
 export function buildFrozenL0(
   store,
   scope,
-  { budgetTokens = 550, branch = '*', handoff = null, axioms = null, sessionId = null } = {},
+  { budgetTokens = 550, branch = '*', handoff = null, axioms = null, sessionId = null, submodular = true } = {},
 ) {
   const budget = Math.max(120, Math.floor(Number(budgetTokens) || 550))
   const pinCap = Math.floor((budget * 300) / 550)
@@ -878,6 +1203,7 @@ export function buildFrozenL0(
     : new Map()
 
   const axiomList = normalizeAxioms(axioms)
+  const agentsText = axiomsToText(axioms)
   let skippedAxioms = 0
 
   const deterministicSort = (a, b) =>
@@ -887,15 +1213,33 @@ export function buildFrozenL0(
 
   const eligible = all.filter(node => {
     if (!node || node.valid_to != null || node.state !== 'active') return false
+    // Compiled guardrails execute deterministically outside the prompt budget.
+    if (node.compiled_guardrail === 1 || node.compiled_guardrail === true) return false
     if (!node.pin && contradictions.has(node.id)) return false
     if (duplicatesAxiom(node.claim, axiomList)) { skippedAxioms++; return false }
     return true
   })
 
-  const pinned = eligible.filter(n => Boolean(n.pin)).sort(deterministicSort)
-  const unpinned = eligible
+  const pinnedRaw = eligible.filter(n => Boolean(n.pin)).sort(deterministicSort)
+  const unpinnedRaw = eligible
     .filter(n => !n.pin && ['constraint', 'procedural', 'strategy', 'decision', 'reference'].includes(n.kind))
     .sort(deterministicSort)
+
+  let pinned = pinnedRaw
+  let unpinned = unpinnedRaw
+  if (submodular && (pinnedRaw.length > 1 || unpinnedRaw.length > 1)) {
+    const packed = packSubmodularL0([...pinnedRaw, ...unpinnedRaw], {
+      budgetTokens: pinCap + indexCap,
+      agentsText,
+      pinShare: pinCap / Math.max(1, pinCap + indexCap),
+    })
+    skippedAxioms += packed.skippedAgentsDup ?? 0
+    if (packed.selected.length) {
+      const picked = new Set(packed.selected.map(n => n.id))
+      pinned = pinnedRaw.filter(n => picked.has(n.id))
+      unpinned = unpinnedRaw.filter(n => picked.has(n.id))
+    }
+  }
 
   const nodeIds = []
   const seenClaims = new Set()
@@ -909,8 +1253,9 @@ export function buildFrozenL0(
     for (const node of pinned) {
       const claim = oneLine(node.claim).trim()
       if (!claim || seenClaims.has(claim)) continue
+      const stressBadge = formatStressedPrefix(node)
       const badge = node.stale_check ? ' [needs-verify]' : ''
-      const line = `- [${node.kind}] ${claim}${badge}`
+      const line = `- [${node.kind}] ${stressBadge}${claim}${badge}`
       const cost = estTokens(line)
       if (used + cost > pinCap) continue
       pinLines.push(line)
@@ -933,7 +1278,8 @@ export function buildFrozenL0(
       const glob = node.paths_glob
         ? oneLine(node.paths_glob)
         : (node.anchor?.startsWith('file:') ? oneLine(node.anchor.slice(5)) : '*')
-      const line = `${node.id} | ${node.kind} | ${glob} | ${title}`
+      const stressBadge = formatStressedPrefix(node)
+      const line = `${node.id} | ${node.kind} | ${glob} | ${stressBadge}${title}`
       const cost = estTokens(line)
       if (used + cost > indexCap) break
       indexLines.push(line)
@@ -1465,6 +1811,11 @@ export const view = node => ({
   pin: Boolean(node.pin), weight: Number(node.weight) || 1, hits: Number(node.hits) || 0,
   state: node.state,
   q_value: Number.isFinite(Number(node.q_value)) ? Number(node.q_value) : 0.5,
+  ...(node.status && node.status !== 'healthy' ? { status: node.status } : {}),
+  ...(node.stress_reason ? { stress_reason: node.stress_reason } : {}),
+  ...(node.symbol_hash ? { symbol_hash: node.symbol_hash } : {}),
+  ...(node.lobe_id ? { lobe_id: node.lobe_id } : {}),
+  ...(node.compiled_guardrail ? { compiled_guardrail: 1 } : {}),
   ...(node.branch ? { branch: node.branch } : {}),
   ...(node.session ? { session: node.session } : {}),
   ...(Number.isInteger(Number(node.seq)) && Number(node.seq) >= 0 ? { seq: Number(node.seq) } : {}),
@@ -1472,6 +1823,68 @@ export const view = node => ({
   ...(node.superseded_by ? { superseded_by: node.superseded_by } : {}),
   ...(node.valid_to ? { supersededAt: Number(node.valid_to) } : {}),
 })
+
+/**
+ * Pure `node:fs` content reader for symbol-level staleness verification.
+ */
+export function readSourceFile(cwd, path) {
+  try {
+    const root = resolve(cwd)
+    const full = resolve(root, String(path ?? ''))
+    if (full !== root && !full.startsWith(root + sep)) return null
+    const info = statSync(full)
+    if (!info.isFile() || info.size > 2 * 1024 * 1024) return null
+    return readFileSync(full, 'utf8')
+  } catch { return null }
+}
+
+/**
+ * Pure `node:fs` Git `.git/logs/HEAD` merge detection (zero subprocesses).
+ * Detects when `branch` was merged into `targetBranch` (or current HEAD reflog)
+ * and promotes high-Q (`>= 0.75` or `pin=1`) nodes from that branch to baseline `'*'`.
+ */
+export function autoPromoteMergedBranch(store, scope, gitDir, targetBranch = 'main', { minQ = 0.75 } = {}) {
+  if (!store || !scope || !gitDir) return { mergedBranches: [], promoted: [] }
+  const reflogPath = join(gitDir, 'logs', 'HEAD')
+  if (!existsSync(reflogPath)) return { mergedBranches: [], promoted: [] }
+
+  let raw = ''
+  try { raw = readFileSync(reflogPath, 'utf8') } catch { return { mergedBranches: [], promoted: [] } }
+
+  const mergedSet = new Set()
+  const mergeRe = /\bmerge\s+([^\s:]+)(?:\s|:|$)/i
+  for (const line of raw.split(/\r?\n/)) {
+    const tab = line.indexOf('\t')
+    const msg = tab >= 0 ? line.slice(tab + 1) : line
+    const m = mergeRe.exec(msg)
+    if (m && m[1] && m[1] !== targetBranch && m[1] !== 'HEAD') {
+      mergedSet.add(m[1].replace(/^refs\/heads\//, ''))
+    }
+  }
+  const mergedBranches = [...mergedSet]
+  if (!mergedBranches.length) return { mergedBranches: [], promoted: [] }
+
+  const slots = mergedBranches.map(() => '?').join(',')
+  const candidates = store.db.prepare(
+    `SELECT * FROM node WHERE scope=? AND state='active' AND valid_to IS NULL
+       AND branch IN (${slots}) AND (pin=1 OR q_value >= ?)`,
+  ).all(scope, ...mergedBranches, minQ)
+
+  const promoted = []
+  const now = typeof store.now === 'function' ? store.now() : Date.now()
+  const update = store.db.prepare("UPDATE node SET branch='*', context_text=?, seen=? WHERE id=? AND scope=?")
+  for (const row of candidates) {
+    const nextCtx = buildNodeContextText({ ...row, branch: '*' })
+    const res = update.run(nextCtx, now, row.id, scope)
+    if (res.changes) promoted.push(row.id)
+  }
+  if (promoted.length) {
+    if (typeof store.bumpGraphEpoch === 'function') store.bumpGraphEpoch()
+    else if (typeof store.graphEpoch === 'number') store.graphEpoch++
+    store.log?.({ scope, action: 'branch_auto_promote', actor: 'git_reflog', detail: { targetBranch, mergedBranches, promoted: promoted.length } })
+  }
+  return { mergedBranches, promoted }
+}
 
 /**
  * Content fingerprint of a project file, or null when it cannot be read safely.

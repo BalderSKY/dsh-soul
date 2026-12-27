@@ -1,7 +1,7 @@
 {
   "name": "dsh-soul",
-  "version": "3.0.0",
-  "description": "Local-first, KV-cache-preserving, self-healing memory & experience compiler for DSH (v3.0)",
+  "version": "3.5.0",
+  "description": "Local-first, KV-cache-preserving, self-healing memory & experience compiler for DSH (v3.5)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,6 +13,9 @@
   },
   "type": "module",
   "main": "index.js",
+  "bin": {
+    "dsh-soul": "./bin/dsh-soul.js"
+  },
   "exports": {
     ".": "./index.js",
     "./compaction": "./compaction.js",
@@ -21,7 +24,7 @@
   },
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
+    "dsh": ">=0.2.1-rc.2 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -31,6 +34,7 @@
   "files": [
     "index.js",
     "compaction.js",
+    "bin/*.js",
     "src/*.js",
     "harness/default/*.md",
     "locale/*.json",
@@ -64,7 +68,7 @@
     "evolution"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1-rc.2 <0.4.0-0"
+    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1-rc.2 <0.5.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-compaction-basic": {

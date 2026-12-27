@@ -1,4 +1,5 @@
 import { oneLine } from './util.js'
+import { STRESSED_BADGE, formatStressedPrefix } from './healer.js'
 
 /**
  * Graph memory — the read path.
@@ -299,6 +300,9 @@ export function memoryView(store, scope, { now = Date.now(), quantum = QUANTUM_M
       entities: mentions.get(node.id) ?? [],
       ageDays: (at - Number(node.created)) / DAY,
       cue: cue[i], reach: P,
+      status: node.status ?? 'healthy',
+      stress_reason: node.stress_reason ?? null,
+      compiled_guardrail: Number(node.compiled_guardrail) ? 1 : 0,
     }
     byId.set(node.id, entry)
     scored.push(entry)
@@ -488,13 +492,18 @@ export function selectCard(view, { budget = 600, labels = LABELS, params = PARAM
       const group = groups.get(dir)
       if (group) group.names.push(path.slice(dir.length))
       else { const line = { kind: 'artifact', dir, names: [path.slice(dir.length)] }; groups.set(dir, line); lines.push(line) }
-    } else lines.push({ kind: entry.kind, text: entry.claim })
+    } else lines.push({ kind: entry.kind, text: entry.claim, ...(entry.status === 'stressed' ? { status: 'stressed' } : {}) })
     seen.add(entry.claim)
     chosen.push(entry)
   }
 
   const ordered = orderProjection(view)
-  const pins = ordered.filter(entry => entry.pin)
+  const eligible = []
+  for (const entry of ordered) {
+    if (entry.compiled_guardrail === 1 || entry.compiled_guardrail === true) continue
+    eligible.push(entry)
+  }
+  const pins = eligible.filter(entry => entry.pin)
   const pinBudget = Math.floor(budget * params.pinShare)
   const rest = []
   for (const entry of pins) {
@@ -504,7 +513,7 @@ export function selectCard(view, { budget = 600, labels = LABELS, params = PARAM
     // Over the pin share, a pin competes as an ordinary constraint.
     else rest.push({ ...entry, score: entry.need + Math.log(12) })
   }
-  rest.push(...ordered.filter(entry => !entry.pin))
+  rest.push(...eligible.filter(entry => !entry.pin))
 
   const load = new Map()
   const remaining = rest.filter(entry => !seen.has(entry.claim))
@@ -539,7 +548,10 @@ export function render(view, { budget = 600, labels = LABELS, params = PARAMS } 
 function renderLine(line, labels = LABELS) {
   // Single-line by construction: the card is a system prompt, so a newline in a claim
   // would render as a second line that is indistinguishable from a real entry.
-  if (!(line.kind === 'artifact' && line.names)) return `- ${labels[line.kind] ?? line.kind}: ${oneLine(line.text)}`
+  if (!(line.kind === 'artifact' && line.names)) {
+    const badge = line.status === 'stressed' ? STRESSED_BADGE + ' ' : ''
+    return `- ${labels[line.kind] ?? line.kind}: ${badge}${oneLine(line.text)}`
+  }
   const dir = oneLine(line.dir)
   const names = line.names.map(oneLine)
   return names.length === 1

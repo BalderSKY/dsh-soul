@@ -1,3 +1,31 @@
+## [3.5.0] - 2026-12-27 — 反射记忆、免疫抗体、2-Hop 自愈波、拓扑分组与可回滚覆盖层
+
+### 热路径零往返与免疫记忆
+- **Append-Only 反射记忆 (`src/reflex.js`)**：在 `tools/post-execute` 命中活跃高优先级（`pin` / `constraint` / `correction` / `Q >= 0.75`）且匹配文件 glob 的规则时，以 `[soul-reflex]` 追加到工具返回尾部（单会话去重、≤2 条 / ≤80 token、排除 `compiled_guardrail`），**0% 系统前缀突变**。
+- **64-bit SimHash 错误免疫抗体 (`src/antibody.js`)**：归一化报错栈（剥离 ANSI、行号列号、时间戳、UUID、临时路径与十六进制地址），使用无分支 SWAR popcount 进行汉明距离检索（10,000 抗体 p95 **`0.1129 ms`**）；报错命中时追加 `[soul-antibody]` 修复提示，后续同文件操作通过后自动沉淀新抗体。
+- **工作帧持久化 (`src/working-frame.js`)**：`turn/end` 异步提取并合并 `goal`、`dead_ends`、`hypotheses`、`active_surface`，写入 Schema v11 `working_frame` 表；`src/compaction.js` 压缩时自动注入 `[working-state]`（≤250 token），确保死胡同结论 **100%** 存活。
+
+### 2-Hop 自愈波、符号级过时检测与预测编码准入闸门
+- **2-Hop 自愈波与 3+1 护栏 (`src/healer.js`)**：接入 `supersedeConflicts` 与 `/soul heal <nodeId> <correction>`，支持 `authority_guardrail`、`scoped_exception`、`same_polarity_agreement`、`same_turn` 护栏，并沿反向 `derived`/`derived_from` 边扩散 2 跳 `stressed` 告警波；召回与 L0 自动标注 `[已存疑·待核实源码]`。
+- **多语言符号级指纹 (`src/symbol-hash.js`)**：支持 JS/TS、Python、Go、Rust 符号级 SHA-256 哈希；`verifyArtifacts` 与 `verifyTouchedFiles` 在 `file:path#symbol` 锚点上仅校验目标符号块，无关行修改 **0.0%** 误报过时。
+- **预测编码准入闸门 & 引用感知 MemRL (`src/memory.js`)**：捕获前对同范围高置信冗余声明（精确匹配或实体+词项 Jaccard ≥ 0.85）折叠为 `support++`/`hits++`（可用 `admissionGate: false` 退回）；`turn/end` 基于工具参数与回复正文区分实际引用节点与忽略节点，在 `shown >= 5 && cited === 0` 时对非置顶/非约束节点执行温和隐式衰减（不删事实节点）。
+
+### 拓扑分组、次模 L0 打包与可回滚 COW 存储（Schema v11）
+- **128d `localHashEmbed` + 在线 GNG 脑叶拓扑 (`src/embedder.js`, `src/gng.js`)**：纯零依赖 128 维确定性哈希向量写入 `node_vec`，在线生长神经气（GNG）按 `(scope, branch)` 自动聚簇功能脑叶并输出 `lobe_id`；Auto-Dream 阶段 1 执行 0-LLM 脑叶摘要蒸馏，大图（≥300 节点）支持 Top-2 脑叶范围向量检索。
+- **次模 L0 打包 (`src/submodular.js`)**：`buildFrozenL0` 默认启用 CELF 懒贪心次模选卡（结合 `AGENTS.md` 去重、`pinShare` 配额与 `id ASC` 确定性平局处理），并预留 PPR 归一化熵拒答检查。
+- **Schema v11、COW 分支覆盖层、`mem_rev` 回滚与快照 (`src/store.js`)**：无损 v10→v11 原子迁移；新增 `working_frame`、`antibody`、`gng_unit`、`gng_edge`、`mem_branch`、`mem_rev` 表与 `status`/`stress_reason`/`symbol_hash`/`lobe_id`/`compiled_guardrail` 列；新增 `/soul fork`、`/soul discard`、`/soul log`、`/soul diff`、`/soul rollback`、`/soul snapshot`（SQLite `VACUUM INTO`）、纯 `node:fs` `.git/logs/HEAD` 合并晋升，以及默认关闭的实验性 `experimental.guardrailCompile` 编译器。
+
+### 零依赖 stdio MCP 服务与 CLI
+- 新增 `src/mcp-server.js` 与 `bin/dsh-soul.js`（`package.json` `bin.dsh-soul`），支持 `initialize`、`tools/list`、`tools/call`（`soul_recall`、`soul_absorb`、`soul_heal`、`soul_fork`）、`resources/list`、`resources/read`（`soul://branch/current`），同时兼容 NDJSON 与 UTF-8 `Content-Length` 帧；CLI 提供 `mcp`、`snapshot`、`status` 子命令。
+
+### DSH `0.4.0-rc.1` 兼容与实测验证（Node 24+，0 运行时依赖）
+- **DSH 最新版适配**：`engines.dsh` 与可选 `peerDependencies["@deepseek-ai/dsh-compaction-basic"]` 升级至 `>=0.2.1-rc.2 <0.5.0-0`；实测 `npm run test:host` 在 `@deepseek-ai/dsh@0.4.0-rc.1` 与 `@deepseek-ai/dsh@0.3.0-rc.5` 上均为 **3/3 通过**（`host.test.mjs`、`compaction-host.test.mjs`、`memory-host.test.mjs`，含 `evaluatePluginCompatibility` 兼容性校验）。
+- `npm test`：**380 项测试，377 通过、0 失败、3 跳过**（含 `tests/v35-integration.test.mjs`、`v35-healer`、`v35-reflex`、`v35-storage`、`v35-topology`、`v35-mcp`）。
+- `bench/latency.mjs`：`agent/pre-step` p95 **`0.10 ms`**（0 同步 SQLite 写入）；5,000 节点 `soul_recall` p95 **`12.10 ms`**；4× C8 Hook 热态 IPC p95 **`1.35 ms`**。
+- `bench/bilingual-recall.mjs`：60 题双语/代码/多跳零嵌入 Recall@5 **`60/60 (100.0%)`**，MRR **`0.856`**，`spanAt` **`30/30`**。
+- `bench/cache-tokens.mjs`：30 轮 System Prefix 字节一致率 **`100.0%`**，EN/ZH 偏斜 **`14.3%`**，L1 较 JSON 节省 **`79.1%`** Token。
+- `bench/reflex-zero-roundtrip.mjs`：p95 **`0.0267 ms`**、KV-Cache 前缀变更 **`0.0%`**；`bench/antibody-repeat-error.mjs`：10,000 抗体 p95 **`0.1129 ms`**、命中率 **`100.0%`**、误报 **`0.0%`**；`bench/refactor-torture.mjs`：0 隔离泄漏、符号误报 **`0.0%`**、工作帧死胡同存活 **`100.0% (4/4)`**。
+
 ## [3.0.0] - 2026-12-14 — 零 KV-Cache 失效、自愈图记忆与演化 2.0
 
 ### 架构与零配置默认体验

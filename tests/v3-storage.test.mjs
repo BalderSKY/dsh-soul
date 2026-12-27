@@ -166,8 +166,8 @@ test('Store sets busy_timeout=5000, supports readOnly mode without migrations', 
   const dbPath = join(dir, 'ro.sqlite')
   const rw = new Store(dbPath)
   try {
-    assert.equal(SCHEMA_VERSION, 10)
-    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, 10)
+    assert.equal(SCHEMA_VERSION, 11)
+    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, 11)
     assert.equal(rw.db.prepare('PRAGMA busy_timeout').get().timeout, 5000)
     rw.recordNodes('p', { nodes: [{ id: 'n1', kind: 'decision', claim: '决定使用 SQLite WAL 模式' }] })
   } finally { rw.close() }
@@ -224,7 +224,7 @@ test('lossless Schema v9 -> v10 migration drops node_terms_fts, backfills span_r
 
   const store = new Store(dbPath)
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 10)
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
     // Legacy node_terms_fts & triggers are dropped
     const legacy = store.db.prepare("SELECT name FROM sqlite_master WHERE name IN ('node_terms_fts','node_terms_ai','node_terms_ad','node_terms_au')").all()
     assert.deepEqual(legacy, [])

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 /**
- * Dual-version real-host test bootstrap supporting both DSH 0.2.1-rc.x and DSH 0.3.0-rc.x.
+ * Multi-version real-host test bootstrap supporting DSH 0.2.1-rc.x, 0.3.0-rc.x, and 0.4.0-rc.x.
  */
 export async function loadDshHost(manifest) {
   const manifestPath = resolve(manifest)

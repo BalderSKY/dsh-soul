@@ -6,33 +6,34 @@
 
 *Local-first, KV-cache-preserving, self-healing memory & experience compiler for DeepSeek Harness (DSH)*
 
-[![Release v3.0.0](https://img.shields.io/badge/release-v3.0.0-0969da?style=flat-square)](https://github.com/icyaaaww/dsh-soul/releases/tag/v3.0.0)
-[![DSH Compatibility](https://img.shields.io/badge/DSH-%3E%3D0.2.1--rc.2%20%3C0.4.0--0-6e40c9?style=flat-square)](https://github.com/icyaaaww/dsh-soul)
+[![Release v3.5.0](https://img.shields.io/badge/release-v3.5.0-0969da?style=flat-square)](https://github.com/icyaaaww/dsh-soul/releases/tag/v3.5.0)
+[![DSH Compatibility](https://img.shields.io/badge/DSH-%3E%3D0.2.1--rc.2%20%3C0.5.0--0-6e40c9?style=flat-square)](https://github.com/icyaaaww/dsh-soul)
 [![Node.js](https://img.shields.io/badge/Node-%3E%3D24-2da44e?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-1f883d?style=flat-square)](#设计保障)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[快速开始](#快速开始) · [架构总览](#架构总览) · [实测基准](#实测基准) · [六大核心革新](#六大核心革新) · [`/soul` 命令参考](#统一-soul-命令参考) · [独立压缩后端](#独立图压缩后端) · [升级指南](#从-v2x-平滑升级至-v30)
+[快速开始](#快速开始) · [架构总览](#架构总览) · [实测基准](#实测基准) · [六大核心革新](#六大核心革新) · [`/soul` 命令参考](#统一-soul-命令参考) · [MCP 与 CLI](#dsh-soul-cli-与-stdio-mcp-server) · [独立压缩后端](#独立图压缩后端) · [升级指南](#从-v2x-平滑升级至-v35)
 
 </div>
 
 ---
 
-**DSH Soul v3.0** 为 [DeepSeek Harness (DSH)](https://github.com/icyaaaww/dsh-soul) 提供**零外部依赖**的本地图记忆、原文跨度检索、无模型图压缩与受控演化能力。基于纯 **Node.js 24+ ESM** 与内置 `node:sqlite` 构建，无需向量数据库或常驻守护进程。
+**DSH Soul v3.5** 为 [DeepSeek Harness (DSH)](https://github.com/icyaaaww/dsh-soul) 提供**零外部依赖**的本地图记忆、原文跨度检索、无模型图压缩与受控演化能力。基于纯 **Node.js 24+ ESM** 与内置 `node:sqlite`（Schema v11）构建，无需向量数据库或常驻守护进程。
 
-- **零 LLM 热路径（`<15 ms`）**：确定性捕获、中英双语混合检索、MemRL 自愈与渐进式披露全程 `0` 次额外模型调用。
-- **100% 会话冻结 KV-Cache 前缀**：静态提示段排序（`C1/C2/C4/C3`）+ 每会话冻结的 L0 记忆包（`dsh-soul:l0`，`550` 中英公平 token），消除每轮系统提示漂移。
-- **开箱即用（`mode: auto`）**：所有经验证的零 LLM v3.0 能力默认启用；无需手工拼接十几项实验开关，也不污染业务仓库 `git status`。
+- **零 LLM 热路径（`<15 ms`）**：确定性捕获、预测编码准入闸门、中英双语混合检索、128d `localHashEmbed` + 在线 GNG 脑叶拓扑、MemRL 引用感知自愈与次模 L0 打包全程 `0` 次额外模型调用。
+- **100% 会话冻结 KV-Cache 前缀 + 追加式反射/抗体**：静态提示段与冻结 L0 记忆包保持 30 轮 **100%** 字节一致；`[soul-reflex]` 与 `[soul-antibody]`（64-bit SimHash 报错免疫）仅追加到工具结果尾部，**0%** 前缀突变。
+- **2-Hop 自愈波、符号级过时与可回滚覆盖层**：支持 `authority`/`scoped_exception`/`same_polarity` 护栏、多语言 `#symbol` 哈希校验、`working_frame` 跨压缩死胡同留存、O(1) COW 分支覆盖层、`mem_rev` 回滚、`VACUUM INTO` 快照及零依赖 stdio MCP Server / `dsh-soul` CLI。
+- **开箱即用（`mode: auto`）**：所有经验证的零 LLM 能力默认启用，不污染业务仓库 `git status`（实验性 `experimental.guardrailCompile` 默认关闭）。
 
 ---
 
 ## 架构总览
 
-DSH Soul v3.0 将记忆管线清晰拆分为 **热路径（`<15 ms · 0 LLM`）**、**回合边界（异步落盘）** 与 **休眠整理 / 受控演化** 三个平面：
+DSH Soul v3.5 将记忆管线清晰拆分为 **热路径（`<15 ms · 0 LLM`）**、**回合边界（异步落盘）** 与 **休眠整理 / 受控演化** 三个平面：
 
 ```mermaid
 flowchart LR
-  subgraph Hot["热路径 Hot Path (p95 0.11-11.4 ms · 0 LLM)"]
+  subgraph Hot["热路径 Hot Path (p95 0.07-11.59 ms · 0 LLM)"]
     direction TB
     PRE["agent/pre-step · 0 同步 SQLite 写入"] --> L0["冻结 L0 前缀 dsh-soul:l0 · 550 CJK 公平 Token"]
     L0 --> LLM["DSH 主模型请求 (100% KV-Cache)"]
@@ -46,7 +47,7 @@ flowchart LR
     direction TB
     CAP["确定性捕获 · 凭据脱敏 · JSON/apply_patch 解析"] --> REV["双时态信念修正 · Worktree Git 作用域 · 防复学墓碑"]
     REV --> HEAL["异步文件过时核验 · 类型守卫 MemRL 奖励归因"]
-    HEAL --> DB[("本地 SQLite · node:sqlite · Schema v10")]
+    HEAL --> DB[("本地 SQLite · node:sqlite · Schema v11")]
   end
 
   subgraph Sleep["休眠整理与演化 2.0 (Auto-Dream / Evolution)"]
@@ -72,16 +73,18 @@ flowchart LR
 
 以下均为仓库内确定性基准与真实宿主实机测得结果（零人工润色，可直接通过 `npm test` 与 `bench/*.mjs` 复现）：
 
-| 维度 | 实测指标 | v3.0.0 实测值 | 对照 / 说明 |
+| 维度 | 实测指标 | v3.5.0 实测值 | 对照 / 说明 |
 | --- | --- | ---: | --- |
-| **热路径延迟** | `agent/pre-step` p95 | **`0.11 ms`** | `0` 次同步 SQLite 写入 |
-| **大规模检索** | `soul_recall` p95（5,000 节点，零嵌入） | **`11.41 ms`** | CJK FTS5 + 4 视图有向 PPR + RRF |
-| **C8 Hook 沙箱** | `4× C8` 沙箱 Hook 热态 IPC p95（Windows） | **`1.83 ms`** | 较 v2.3 冷启动提速约 **`~500×`** |
-| **KV-Cache 稳定度** | 30 轮 System Prefix 字节一致率 | **`100%`** | 对比 v2.3 `dynamics` 的 `0%` |
+| **热路径延迟** | `agent/pre-step` p95 | **`0.07 ms`** | `0` 次同步 SQLite 写入 |
+| **大规模检索** | `soul_recall` p95（5,000 节点，零嵌入） | **`11.59 ms`** | CJK FTS5 + 4 视图有向 PPR + RRF |
+| **C8 Hook 沙箱** | `4× C8` 沙箱 Hook 热态 IPC p95（Windows） | **`1.44 ms`** | 较 v2.3 冷启动提速数百倍 |
+| **KV-Cache 稳定度** | 30 轮 System Prefix 字节一致率 | **`100.0%`** | 对比 v2.3 `dynamics` 的 `0%` |
 | **回捞 Token 节省** | `soul_recall` L1 Markdown 输出体积 | **`-79.1%`** | 对比原始 JSON 载荷 |
-| **双语召回质量** | Recall@5（60 题 EN/ZH/代码/多跳，零嵌入） | **`100% (60/60)`** | **MRR `0.856`**，无需任何外部 Embedding |
-| **工作集自愈** | FadeMem + MemRL 自动清理降幅 | **`-54.0%`** | 事实类节点（约束/决策/产物）误降级 **`0`** |
-| **双宿主与兼容验证** | 全量自动化 + 双宿主 + 逐字节兼容 | **`328/328`** | 真实 `@deepseek-ai/dsh@0.3.0-rc.2` 全通 + `0.2.1-rc.5` 宿主 `3/3` + `bench/compat.mjs` `15/15` 逐字节一致 |
+| **双语召回质量** | Recall@5（60 题 EN/ZH/代码/多跳，零嵌入） | **`100% (60/60)`** | **MRR `0.856`**，`spanAt` `30/30` |
+| **追加式反射记忆** | 500 节点 / 2,000 查询 p95 | **`0.015 ms`** | KV-Cache 前缀变更 **`0.0%`**，重复注入 `0` |
+| **SimHash 抗体** | 10,000 抗体扫描 p95 | **`0.091 ms`** | 重复报错命中 **`100.0%`**，误报 **`0.0%`** |
+| **自愈 / 符号 / 工作帧** | `refactor-torture` 基准 | **`0` 泄漏 / `0.0%` 误报 / `4/4`** | 2-hop 告警波、符号级 `#symbol`、死胡同 `167/250 tok` 留存 |
+| **全量自动化测试** | `npm test`（含 v3.5 集成/MCP/存储/拓扑/自愈/反射） | **`377/377` pass** | `380` total（`3` skipped，0 fail） |
 
 > [!NOTE]
 > 上述基准覆盖本地存储、检索、KV-Cache 稳定性、自愈 GC、Hook 沙箱与真实 Cordis/AgentLoop 宿主接线（采用确定性模型适配器），不将其夸大为开放任务下的端到端真实模型解题率。
@@ -116,7 +119,7 @@ flowchart LR
   - **阶段 2（可选）**：仅在配置侧路模型且未超预算时执行限额反思归纳。
 - **演化 2.0（`mode: evolve`）**：
   - 支持面向 `C1–C5` 的 **ACE 原子条目增量**（`ADD_BULLET` / `PATCH_BULLET` / `DEPRECATE_BULLET`），拒绝整段改写漂移。
-  - **常驻 `--permission` 沙箱 C8 Worker 池**：复用进程、按堆内存与调用次数自动回收、单 Hook 超时与崩溃隔离，Windows 上 4× Hook 热态延迟降至 **`1.83 ms`**。
+  - **常驻 `--permission` 沙箱 C8 Worker 池**：复用进程、按堆内存与调用次数自动回收、单 Hook 超时与崩溃隔离，Windows 上 4× Hook 热态延迟降至 **`1.44 ms`**。
   - **非破坏性 Tracked-Only 脏工作区快照**：在存在未提交改动时也能安全运行固定对照验证；`C6` 技能在 `mode: auto` 下即可脱离 `llm.stream` 独立提供；支持 `/soul evolve reopen` 重新打开已退役经验簇。
 
 ### 6. 人本透明盒 DX (`MEMORY.md` 镜像、统一 `/soul` CLI & 环境遥测)
@@ -131,12 +134,12 @@ flowchart LR
 ### 环境要求与安装
 
 - **Node.js**：`>= 24`（依赖内置 `node:sqlite` 与 `--permission`）
-- **DSH**：`>= 0.2.1-rc.2 < 0.4.0-0`（原生适配 DSH `0.3.0-rc.2` 的 `systemPrompt.section`、`sessionProjections`、`isConcurrencySafe`、`host: 'independent'`，并完整兼容 `0.2.1-rc.2`–`0.2.1-rc.5`）
+- **DSH**：`>= 0.2.1-rc.2 < 0.5.0-0`（原生适配 DSH `0.4.0-rc.1` 与 `0.3.0-rc.5` 的 `systemPrompt.section`、`sessionProjections`、`isConcurrencySafe`、`host: 'independent'`，并完整兼容 `0.2.1-rc.2`–`0.2.1-rc.5`）
 
-通过 [v3.0.0 Release](https://github.com/icyaaaww/dsh-soul/releases/tag/v3.0.0) 安装：
+通过 [v3.5.0 Release](https://github.com/icyaaaww/dsh-soul/releases/tag/v3.5.0) 安装：
 
 ```powershell
-dsh plugin --profile tui add "https://github.com/icyaaaww/dsh-soul/releases/download/v3.0.0/dsh-soul-3.0.0.tgz"
+dsh plugin --profile tui add "https://github.com/icyaaaww/dsh-soul/releases/download/v3.5.0/dsh-soul-3.5.0.tgz"
 ```
 
 > [!WARNING]
@@ -166,7 +169,7 @@ dsh plugin --profile tui add "https://github.com/icyaaaww/dsh-soul/releases/down
 
 ## 统一 `/soul` 命令参考
 
-v3.0 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后兼容别名。
+v3.5 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后兼容别名。
 
 ### 日常记忆 CRUD 与检索
 
@@ -191,6 +194,18 @@ v3.0 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后
 | `/soul export-agents [--dry-run]` | 将高 Q 值置顶不变量晋升导出至项目 `AGENTS.md` |
 | `/mem style [history \| set \| accept \| revoke \| global]` | 管理与事实图分账的中英协作偏好规则（角色 `any/review/build`） |
 
+### 2-Hop 自愈、COW 分支覆盖层、`mem_rev` 回滚与快照
+
+| 命令 | 说明 |
+| --- | --- |
+| `/soul heal <nodeId> <correction>` | 触发带护栏（`authority` / `scoped_exception` / `same_polarity` / `same_turn`）的 2-hop 自愈波 |
+| `/soul fork <branch> [label]` | 创建 O(1) COW 覆盖层分支（不传参数时列出当前分支） |
+| `/soul discard <branch>` | 丢弃指定 COW 覆盖层分支及其专属节点、边与 GNG 脑叶 |
+| `/soul log [n]` | 查看最近 `n` 条 `mem_rev` 变更记录（默认 `20`） |
+| `/soul diff <revA> <revB>` | 对比两个 `mem_rev` 版本之间的节点与边差异 |
+| `/soul rollback <revId>` | 按 `mem_rev` 增量历史安全回滚记忆状态 |
+| `/soul snapshot [path]` | 通过 WAL 安全的 SQLite `VACUUM INTO` 生成一致快照 |
+
 ### Auto-Dream 整理与自检诊断
 
 | 命令 | 说明 |
@@ -212,6 +227,26 @@ v3.0 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后
 | `/soul evolve reopen <id>` | 显式重新打开已退役的经验簇，允许基于新证据再次验证 |
 | `/soul evolve rollback [rev]` | 安全回滚至指定版本并撤销对应技能/脚本/Hook |
 | `/evolve report` / `/evolve log [n]` | 查看经验池转化漏斗、费用账本与完整审计日志 |
+
+---
+
+## `dsh-soul` CLI 与 stdio MCP Server
+
+v3.5 内置零依赖 CLI（`bin/dsh-soul.js`）与标准 MCP JSON-RPC 2.0 服务（`src/mcp-server.js`），同时兼容 NDJSON 与 UTF-8 `Content-Length` 帧，方便外部 Agent/IDE 直接挂载本地记忆库。
+
+```powershell
+# 启动 stdio MCP Server（默认 scope=default, branch=*）
+dsh-soul mcp --db "C:\path\to\evolve.sqlite" --scope default --branch *
+
+# 生成 WAL 安全快照（SQLite VACUUM INTO）
+dsh-soul snapshot --db "C:\path\to\evolve.sqlite" --out "C:\path\to\backup.sqlite"
+
+# 查看记忆库状态
+dsh-soul status --db "C:\path\to\evolve.sqlite" --scope default
+```
+
+- **MCP Tools**：`soul_recall`、`soul_absorb`、`soul_heal`、`soul_fork`
+- **MCP Resources**：`soul://branch/current`（当前分支作用域计数、活跃/置顶/存疑节点与分支列表）
 
 ---
 
@@ -240,20 +275,21 @@ v3.0 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后
 | **C5 委派指引** | `subagents.md` | `evolve_catalog` + `evolve_delegate` 驱动真实子代理委派并汇总预算 |
 | **C6 技能** | `skills/<name>/SKILL.md` | 注册至宿主 `ctx.skills` provider；`mode: auto` 下即可脱离 `llm.stream` 独立提供 |
 | **C7 脚本** | `scripts/<name>.mjs` | `evolve_script` 独立纯函数沙箱执行 JSON 转换（无网络/文件/环境变量） |
-| **C8 反馈 Hook** | `hooks/<name>.mjs` | 常驻 `--permission` 热池响应 `tools/post-execute`，追加非阻塞建议（`1.83 ms` p95） |
+| **C8 反馈 Hook** | `hooks/<name>.mjs` | 常驻 `--permission` 热池响应 `tools/post-execute`，追加非阻塞建议（`1.44 ms` p95） |
 
 </details>
 
 ---
 
-## 从 v2.x 平滑升级至 v3.0
+## 从 v2.x 平滑升级至 v3.5
 
 1. **升级前备份**：停止正在读写该库的 DSH 实例，备份对应 profile 目录下的 `evolve.sqlite`（含 `-wal` / `-shm` 文件）。
-2. **原子无损迁移（Schema v9 → v10）**：首次启动 `dsh-soul v3.0` 时自动完成：
+2. **原子无损迁移（Schema v9 → v10 → v11）**：首次启动 `dsh-soul v3.5` 时自动完成：
    - 从现有 `span` 回填 `span_ref`，补充双时态、Git 作用域与效用字段（`branch`、`paths_glob`、`git_sha`、`event_time`、`superseded_by`、`stale_check`、`q_value`、`helpful`、`harmful`、`last_helpful_at`、`context_text`）。
    - 创建 `tombstone`、`node_vec` 及上下文增强 `node_fts`（干净移除旧版 `node_terms_fts` 表与触发器）。
+   - v11 新增 `working_frame`、`antibody`、`gng_unit`、`gng_edge`、`mem_branch`、`mem_rev` 表及 `status`、`stress_reason`、`symbol_hash`、`lobe_id`、`compiled_guardrail` 列。
    - 主检出项目的 `projectScope` 哈希与 v2.3.0 **100% 逐字节一致**，历史记忆无缝继承，无需重跑索引。
-3. **灰度兼容与回退**：如需在迁移期保留与 v2.3.0 一致的卡片格式与原始 JSON 回捞，只需配置 `mode: 'legacy'`。旧版 v2.x 二进制无法打开 Schema v10 数据库，如需降级请恢复升级前备份。
+3. **灰度兼容与回退**：如需在迁移期保留与 v2.3.0 一致的卡片格式与原始 JSON 回捞，只需配置 `mode: 'legacy'`。旧版 v2.x 二进制无法打开 Schema v11 数据库，如需降级请恢复升级前备份。
 
 ---
 
@@ -276,23 +312,29 @@ v3.0 提供统一入口 `/soul`，同时完整保留 `/mem` 与 `/evolve` 向后
 dsh-soul/
 ├─ index.js                  主插件入口：mode 预设、冻结 L0、事件、工具、/soul 命令与遥测
 ├─ compaction.js             独立图压缩入口（复用 dshSoulBridge 或只读 SQLite）
+├─ bin/dsh-soul.js           零依赖 CLI（mcp / snapshot / status）
 ├─ cordis.patch.yml          DSH 零配置默认挂载片段（mode: auto）
 ├─ src/
-│  ├─ store.js               SQLite Schema v10、原子迁移、tombstone、span_ref 与 node_fts
-│  ├─ memory.js              冻结 L0、双时态信念修正、MemRL 归因、过时校验与回捞编排
-│  ├─ graph-search.js        CJK 混合 FTS5 + 4 视图有向 PPR + RRF 融合 + 可选向量钩子
+│  ├─ store.js               SQLite Schema v11、原子迁移、COW 分支、mem_rev、快照与 node_fts
+│  ├─ memory.js              冻结 L0、双时态信念修正、准入闸门、引用感知 MemRL 与回捞编排
+│  ├─ reflex.js / antibody.js Append-Only 反射注入与 64-bit SimHash 错误免疫抗体
+│  ├─ healer.js / symbol-hash.js 2-hop 自愈波、3+1 护栏与多语言 #symbol 哈希校验
+│  ├─ working-frame.js       跨压缩 working_frame 死胡同与假设留存
+│  ├─ embedder.js / gng.js / submodular.js 128d 本地哈希向量、在线 GNG 脑叶拓扑与次模 L0 打包
+│  ├─ mcp-server.js          零依赖 stdio MCP JSON-RPC 2.0 服务
+│  ├─ graph-search.js        CJK 混合 FTS5 + 4 视图有向 PPR + RRF 融合 + 向量扩展
 │  ├─ graph-memory.js        FadeMem 衰减、MemRL 复合重排与图动力学
 │  ├─ dream.js               分脑 Auto-Dream 整理引擎与 SQLite 租约调度
 │  ├─ mirror.js              外部/仓库内双向 MEMORY.md 镜像、AGENTS.md 去重与晋升
-│  ├─ format.js              紧凑 L1/L2 Markdown 输出、/soul status/why/doctor 格式化
+│  ├─ format.js              紧凑 L1/L2 Markdown 输出、/soul status/why/doctor/branch/rev 格式化
 │  ├─ skeleton.js            JSON/apply_patch 参数解析、结构抽取与骨架压缩
 │  ├─ span-index.js          增量 FTS5 原文跨度索引（Top-24 IDF 长中文查询支持）
 │  ├─ component-worker.js    常驻 --permission 沙箱 C8 Hook 热池
 │  ├─ evolve.js / edit.js    Evolution 2.0、ACE 原子增量、重开与门控验证
 │  └─ collaboration.js / topics.js / compaction.js / ...
 ├─ harness/default/          C1–C5 默认框架指引
-├─ tests/                    328 项单元、回归、v3 全模块与真实宿主集成测试
-├─ bench/                    延迟、KV-Cache、双语召回、自愈、信念修正、ACE 与兼容性基准
+├─ tests/                    380 项单元、回归、v3/v3.5 全模块与真实宿主集成测试
+├─ bench/                    延迟、KV-Cache、双语召回、自愈、信念修正、反射/抗体/重构酷刑基准
 └─ docs/                     历史设计与验证记录
 ```
 
@@ -311,9 +353,12 @@ node bench/bilingual-recall.mjs
 node bench/cache-tokens.mjs
 node bench/self-healing.mjs
 node bench/belief-revision.mjs
+node bench/reflex-zero-roundtrip.mjs
+node bench/antibody-repeat-error.mjs
+node bench/refactor-torture.mjs
 node bench/evolution-ace.mjs
 
-# 指定真实 DSH 宿主运行集成验证（支持 0.2.1-rc.2+ 及 0.3.0-rc.2）
+# 指定真实 DSH 宿主运行集成验证（支持 0.2.1-rc.2+、0.3.0-rc.5 及 0.4.0-rc.1）
 $env:DSH_TEST_PACKAGE = 'C:/path/to/node_modules/@deepseek-ai/dsh/package.json'
 npm run test:host
 ```
